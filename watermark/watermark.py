@@ -45,6 +45,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -706,6 +707,23 @@ def ignore_ctrl_c() -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
+def bounded_map(pool, fn, args, window: int):
+    """pool.map with at most `window` results waiting. Executor.map submits every
+    item at once, so the decoder threads would decode the whole folder ahead of
+    LaMa and keep every decoded image in memory until its turn."""
+    pending = deque()
+    it = iter(args)
+    for a in it:
+        pending.append(pool.submit(fn, a))
+        if len(pending) >= window:
+            break
+    while pending:
+        yield pending.popleft().result()
+        nxt = next(it, None)
+        if nxt is not None:
+            pending.append(pool.submit(fn, nxt))
+
+
 # --- cache, report, previews ----------------------------------------------------------
 
 def file_key(path: Path) -> list[int]:
@@ -912,7 +930,7 @@ def process_folder(root: Path, out: Path, args) -> int:
     pending = []
     try:
         with ThreadPoolExecutor(max_workers=args.threads) as tp:
-            for n, (p, array, head, err) in enumerate(tp.map(decoded, files), 1):
+            for n, (p, array, head, err) in enumerate(bounded_map(tp, decoded, files, args.threads * 2), 1):
                 rel = p.relative_to(root).as_posix()
                 if err:
                     rows.append([rel, "", "", "", "unreadable", "", err])
