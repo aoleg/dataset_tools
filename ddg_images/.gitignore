@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+# Your own queries files and test output
+local/

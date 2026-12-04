@@ -1,0 +1,43 @@
+# Sites that ddg_images never downloads from: AI image generators and their image hosts.
+# ddg_images.py reads this file on every run. Add more files with --blacklist FILE.
+#
+# One rule per line:
+#   example.com     blocks the domain and all its subdomains
+#   /pattern/       blocks every URL that the regular expression matches (case ignored)
+# Text after whitespace and # is a comment.
+# A result is blocked when its image URL, its page or any listed copy matches.
+
+# Yandex Shedevrum (also stored on avatars.mds.yandex.net under these path names)
+shedevrum.ai
+/shedevrum/
+/masterpiecer/
+
+# Image generators and their CDNs
+civitai.com
+leonardo.ai
+ideogram.ai
+nightcafe.studio
+starryai.com
+openart.ai
+tensor.art
+pixai.art
+seaart.ai
+krea.ai
+craiyon.com
+lexica.art
+playground.com
+playgroundai.com
+getimg.ai
+deepai.org
+artbreeder.com
+dreamstudio.ai
+midjourney.com
+mj.run
+firefly.adobe.com
+generated.photos
+thispersondoesnotexist.com
+
+# Generators on shared hosts
+/oaidalleapiprodscus\.blob\.core\.windows\.net/   # OpenAI DALL-E
+/\bOIG\d?[-_.]/                                   # Bing Image Creator
+/ai[-_]?generated/                                # "ai-generated" in a path
