@@ -32,6 +32,12 @@ folders keeps every folder's slot and gives each the best copy (--sorted-copies
 keep), or keeps one (one).
 Copies that match by features only are listed for review and left alone.
 
+Frozen folders (--frozen) are references that are never written to: nothing in
+them moves, nothing is written in or next to them, and their hashes and scores
+are cached in frozen.json in the first folder's <root>_duplicates instead. A
+group that holds a frozen copy keeps it, and every other copy of the group moves
+out. Two frozen images are never compared with each other.
+
 Watermarks (--watermark): the watermark tool's detectors (../watermark; both of
 them by default, --watermark-detector picks one) run on the copies of every
 group, after scoring, and their boxes are recorded in hashes.json next to the
@@ -46,7 +52,7 @@ higher) is copied into <root>_replacements under the name of the copy it would
 replace, to be cleaned with the watermark tool and dropped in; --undo removes
 those copies.
 
-Usage:    python dedup.py <folder> [<folder> ...] [--sorted FOLDER] [--sorted-copies keep|one]
+Usage:    python dedup.py <folder> [<folder> ...] [--sorted FOLDER] [--frozen FOLDER] [--sorted-copies keep|one]
           [--promote-margin X] [--match loose|strict|exact] [--dry-run] [--undo]
           [--exclude NAME] [--workers N] [--gpu] [--review]
           [--watermark] [--watermark-conf X] [--watermark-clean X] [--watermark-detector dino3|yolo11x|both]
@@ -78,7 +84,13 @@ HASHES_NAME = "hashes.json"
 VERIFIED_NAME = "verified.json"
 PLAN_NAME = "plan.json"
 MOVES_NAME = "moves.jsonl"
+FROZEN_CACHE_NAME = "frozen.json"   # in the first folder's <root>_duplicates: hashes and scores of the frozen folders
 CACHE_VERSION = 1
+# Folder roles: raw downloads, curated trees (--sorted), and references that are
+# never written to (--frozen).
+UNSORTED, SORTED, FROZEN = 0, 1, 2
+ROLE_NAMES = {UNSORTED: "unsorted", SORTED: "sorted", FROZEN: "frozen"}
+FROZEN_ROOTS = []                   # set by main; every write is checked against them (assert_writable)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".avif"}
 # A caption is any of these; a sidecar is every other file of an image's name, whatever its
@@ -492,7 +504,7 @@ class Item:
         self.sidecars = []               # every other file of its folder and stem that is not an image
         self.mates = []                  # idx of the other images of its folder and stem (link_stems)
         self.data = {}
-        self.role = role                 # 0 unsorted (raw downloads), 1 sorted (curated tree)
+        self.role = role                 # UNSORTED (raw downloads), SORTED (curated tree) or FROZEN (reference)
 
     @property
     def captioned(self) -> bool:
@@ -548,7 +560,18 @@ def load_cache(root: Path) -> dict:
     return {}
 
 
+def assert_writable(*paths) -> None:
+    """Stop before any write in or under a frozen folder. Every move, copy and
+    JSON write of the tool goes through here."""
+    for p in paths:
+        p = Path(p)
+        for f in FROZEN_ROOTS:
+            if p == f or p.is_relative_to(f):
+                raise RuntimeError(f"refusing to write in the frozen folder {f}: {p}")
+
+
 def write_json(path: Path, obj) -> None:
+    assert_writable(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -577,6 +600,7 @@ def claim_out(root: Path, create: bool = True, say=print) -> Path:
     if is_marked(root):
         raise SystemExit(f"{root} is a folder the dataset tools made next to a dataset, not a dataset")
     out = out_dir(root)
+    assert_writable(root, out)
     if out.exists() and not is_marked(out) and (not out.is_dir() or any(out.iterdir())):
         raise SystemExit(f"{out} exists and was not made by the dataset tools; rename it or move it away, "
                          f"the duplicates of {root.name} go there")
@@ -649,9 +673,13 @@ def load_verified(roots) -> dict:
     return out
 
 
-def save_verified(roots, items, cache) -> None:
-    """Each root keeps the results for pairs that involve one of its images."""
+def save_verified(roots, items, cache, skip=()) -> None:
+    """Each root keeps the results for pairs that involve one of its images.
+    skip: root indices that get no file (frozen folders); a pair of a frozen and
+    a live image is kept by the live image's root."""
     for ri, root in enumerate(roots):
+        if ri in skip:
+            continue
         mine = {it.data["sha256"][:20] for it in items if it.root_idx == ri and "sha256" in it.data}
         pairs = {k: v for k, v in cache.items() if k.split("|")[0] in mine or k.split("|")[1] in mine}
         write_json(out_dir(root) / VERIFIED_NAME,
@@ -664,10 +692,51 @@ def write_cache(root: Path, files: dict) -> None:
                 "written": datetime.now().isoformat(timespec="seconds"), "files": files})
 
 
-def save_caches(roots, items) -> None:
+def save_caches(roots, items, roles=None, frozen_cache=None) -> None:
+    """hashes.json of every live root. The entries of the frozen roots go to
+    frozen_cache (the path of frozen.json), never next to the frozen folders."""
+    frozen = {}
     for ri, root in enumerate(roots):
-        write_cache(root, {it.rel: {"size": it.size, "mtime_ns": it.mtime, **it.data}
-                           for it in items if it.root_idx == ri and it.data})
+        files = {it.rel: {"size": it.size, "mtime_ns": it.mtime, **it.data}
+                 for it in items if it.root_idx == ri and it.data}
+        if roles and roles[ri] == FROZEN:
+            frozen[str(root)] = files
+        else:
+            write_cache(root, files)
+    if frozen and frozen_cache is not None:
+        write_frozen_cache(frozen_cache, frozen)
+
+
+# --- the cache of the frozen folders ------------------------------------------
+# Nothing is written in or next to a frozen folder, so its hashes and scores are
+# kept in frozen.json in the <root>_duplicates of the first live folder, by
+# frozen folder and relative path. A run reads frozen.json from the output
+# folder of every live folder, so a later run with the folders in another order
+# still finds it; folders that are not part of a run keep their entries.
+
+def load_frozen_cache(live_roots) -> dict:
+    """{frozen root as text: {rel: entry}}, merged from the live roots' output folders."""
+    out = {}
+    for root in reversed(list(live_roots)):           # the first root's file wins
+        try:
+            data = json.loads((out_dir(root) / FROZEN_CACHE_NAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if data.get("version") == CACHE_VERSION:
+            out.update(data.get("roots", {}))
+    return out
+
+
+def write_frozen_cache(path: Path, roots: dict) -> None:
+    """Write the entries of this run's frozen roots, keeping those of other frozen roots in the file."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        kept = data.get("roots", {}) if data.get("version") == CACHE_VERSION else {}
+    except (OSError, ValueError):
+        kept = {}
+    kept.update(roots)
+    write_json(path, {"version": CACHE_VERSION, "tool": "dedup.py",
+                      "written": datetime.now().isoformat(timespec="seconds"), "roots": kept})
 
 
 def carry_cache(root: Path, entries) -> int:
@@ -909,6 +978,7 @@ def repl_conversion(src_format: str, target: Path):
 
 def write_replacement(src: Path, dst: Path, fmt) -> None:
     """A byte copy (fmt None), or the upright pixels in fmt without EXIF."""
+    assert_writable(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if fmt is None:
         shutil.copy2(src, dst)
@@ -955,6 +1025,7 @@ def prune_manifest(folder: Path) -> None:
         if len(left) != len(data.get("files", [])):
             write_json(path, {**data, "files": left})
         return
+    assert_writable(path)
     path.unlink()
     for dirpath, _, _ in os.walk(folder, topdown=False):
         if not os.listdir(dirpath):
@@ -972,7 +1043,9 @@ def hash_rule_ok(p, d, rules):
 def find_candidates(items, max_p, max_d, per_image):
     """(i, j, phash distance, dhash distance) for i < j: pairs within the window,
     each image limited to its per_image nearest (None: no limit). Plain, animated
-    and colour-vs-monochrome pairs are left out."""
+    and colour-vs-monochrome pairs are left out. Two frozen images are never a
+    pair: a frozen image is compared with the live images only, and its
+    per_image nearest are taken among them."""
     cand = [it for it in items if not it.data.get("animated") and it.data["luma_std"] >= FLAT_LUMA_STD]
     n = len(cand)
     if n < 2:
@@ -981,30 +1054,36 @@ def find_candidates(items, max_p, max_d, per_image):
     dh = np.array([int(it.data["dhash"], 16) for it in cand], dtype=np.uint64)
     col = np.array([it.data["colour"] for it in cand], dtype=np.float32)
     ids = np.array([it.idx for it in cand])
+    frozen = np.array([it.role == FROZEN for it in cand])
+    live = np.nonzero(~frozen)[0]
     found = {}
-    # The XOR blocks are block x n uint64 each; keep them near 160 MB whatever n is.
-    block = max(16, min(1024, 10_000_000 // n))
-    for start in range(0, n, block):
-        stop = min(start + block, n)
-        dp = np.bitwise_count(ph[start:stop, None] ^ ph[None, :]).astype(np.int16)
-        dd = np.bitwise_count(dh[start:stop, None] ^ dh[None, :]).astype(np.int16)
-        ok = (dp <= max_p) & (dd <= max_d)
-        ok[np.arange(stop - start), np.arange(start, stop)] = False
-        if per_image is not None and per_image < n:
-            score = np.where(ok, dp + dd, 9999)
-            top = np.argpartition(score, per_image, axis=1)[:, :per_image]
-            keep = np.zeros_like(ok)
-            np.put_along_axis(keep, top, True, axis=1)
-            ok &= keep
-        rows, cols = np.nonzero(ok)
-        gi = rows + start
-        ca, cb = col[gi], col[cols]
-        hi, lo = np.maximum(ca, cb), np.minimum(ca, cb)
-        same_colour = ~((hi >= COLOUR_MIN) & (lo < COLOUR_RATIO * hi))
-        for a, b, p, d in zip(gi[same_colour], cols[same_colour],
-                              dp[rows, cols][same_colour], dd[rows, cols][same_colour]):
-            i, j = int(ids[a]), int(ids[b])
-            found[(min(i, j), max(i, j))] = (int(p), int(d))
+    # live rows against every image, frozen rows against the live images only
+    for rows, cols in ((live, np.arange(n)), (np.nonzero(frozen)[0], live)):
+        m = len(cols)
+        if not len(rows) or m < 1:
+            continue
+        # The XOR blocks are block x m uint64 each; keep them near 160 MB whatever m is.
+        block = max(16, min(1024, 10_000_000 // m))
+        for start in range(0, len(rows), block):
+            r = rows[start:start + block]
+            dp = np.bitwise_count(ph[r, None] ^ ph[None, cols]).astype(np.int16)
+            dd = np.bitwise_count(dh[r, None] ^ dh[None, cols]).astype(np.int16)
+            ok = (dp <= max_p) & (dd <= max_d) & (r[:, None] != cols[None, :])
+            if per_image is not None and per_image < m:
+                score = np.where(ok, dp + dd, 9999)
+                top = np.argpartition(score, per_image, axis=1)[:, :per_image]
+                keep = np.zeros_like(ok)
+                np.put_along_axis(keep, top, True, axis=1)
+                ok &= keep
+            rr, cc = np.nonzero(ok)
+            gi, gj = r[rr], cols[cc]
+            ca, cb = col[gi], col[gj]
+            hi, lo = np.maximum(ca, cb), np.minimum(ca, cb)
+            same_colour = ~((hi >= COLOUR_MIN) & (lo < COLOUR_RATIO * hi))
+            for a, b, p, d in zip(gi[same_colour], gj[same_colour],
+                                  dp[rr, cc][same_colour], dd[rr, cc][same_colour]):
+                i, j = int(ids[a]), int(ids[b])
+                found[(min(i, j), max(i, j))] = (int(p), int(d))
     return [(i, j, p, d) for (i, j), (p, d) in found.items()]
 
 
@@ -1285,7 +1364,7 @@ def find_edges(items, mode, cache, workers, gpu=False):
     for group in by_sha.values():
         for a in group:
             for b in group:
-                if a < b:
+                if a < b and not (items[a].role == FROZEN and items[b].role == FROZEN):
                     edges[(a, b)] = ("exact", {})
     rules = MATCH_RULES[mode]
     if not rules:
@@ -1417,7 +1496,11 @@ def plan_groups(items, edges, scorer, wm_thr=None):
     for comp in components(set(adj), adj):
         if len(comp) < 2:
             continue
-        keeper, reason = pick_keeper(comp, items, wm_thr)
+        frozen = [i for i in comp if items[i].role == FROZEN]
+        if frozen:                        # a frozen copy always stays (decide_group)
+            keeper, reason = rank_members(frozen, items)[0], "a copy of a frozen image"
+        else:
+            keeper, reason = pick_keeper(comp, items, wm_thr)
         # steps from the keeper, for the plan: 1 = matches the keeper directly
         steps, frontier = {keeper: 0}, [keeper]
         while frontier:
@@ -1473,6 +1556,7 @@ def stem_files(path: Path):
 
 
 def move_file(src: Path, dst: Path) -> None:
+    assert_writable(src, dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         shutil.move(str(src), str(dst))
@@ -1499,7 +1583,7 @@ def sidecars_shared(it, moving) -> bool:
 
 def describe(it, wm_thr=None):
     s = it.data.get("score_info", {})
-    return {"path": str(it.path), "role": "sorted" if it.role == 1 else "unsorted",
+    return {"path": str(it.path), "role": ROLE_NAMES[it.role],
             "w": it.data.get("w"), "h": it.data.get("h"),
             "tier": s.get("tier"), "score": s.get("score"), "caption": it.captioned,
             "mtime": datetime.fromtimestamp(it.mtime / 1e9).isoformat(timespec="seconds"),
@@ -1729,12 +1813,27 @@ def decide_group(group, items, edges, with_roles, margin, policy="keep", wm_thr=
     keeper), sync (slots that get a copy), slots (the report per sorted copy),
     reason, steps, report, skip (why nothing moves) for review groups, and
     replacement (a watermarked copy significantly better than the keeper).
+
+    A group that holds a frozen copy (--frozen) is decided before all of
+    that: the best frozen copy is the keeper, every copy that is not frozen
+    moves out, whatever its quality or role, and the other frozen copies stay
+    where they are. Nothing is promoted, synced or copied into a frozen
+    folder, and no replacement copy is made.
     """
     keeper, losers, reason, steps = group
     members = [keeper] + list(losers)
     d = {"keeper": keeper, "losers": list(losers), "reason": reason, "steps": steps, "members": members,
          "report": {}, "skip": None, "promote": None, "sync": [], "slots": [], "slot_like": set(),
-         "replacement": None}
+         "replacement": None, "frozen": []}
+    frozen = [i for i in members if items[i].role == FROZEN]
+    if frozen:
+        best = keeper if items[keeper].role == FROZEN else rank_members(frozen, items)[0]
+        live = sorted(i for i in members if items[i].role != FROZEN)
+        d.update(keeper=best, losers=live, frozen=sorted(i for i in frozen if i != best),
+                 reason="a copy of a frozen image",
+                 steps=steps if best == keeper else steps_from(best, members, edges))
+        d["report"] = frozen_report(best, live, items, margin)
+        return d
     rank, classes, split = quality_rank(members, items, wm_thr)
     if not with_roles:
         d["replacement"] = replacement_for(d, items, margin, classes, split)
@@ -1804,6 +1903,24 @@ def decide_group(group, items, edges, with_roles, margin, policy="keep", wm_thr=
     return d
 
 
+def frozen_report(best, live, items, margin):
+    """The role report of a group with a frozen copy. better_than_frozen: the
+    best live copy reaches a larger bucket than the frozen copy, or scores the
+    promotion margin or more higher in the same bucket; it still moves out, the
+    note is there for a hand upgrade of the frozen folder."""
+    def q(i):
+        si = items[i].data["score_info"]
+        return (si["tier"], si["score"])
+
+    rep = {"roles": "frozen"}
+    top = max(live, key=q)
+    (tl, sl), (tf, sf) = q(top), q(best)
+    if tl > tf or (tl == tf and sl - sf >= margin):
+        rep["better_than_frozen"] = {"path": str(items[top].path), "tier_delta": tl - tf,
+                                     "score_delta": round(sl - sf, 2)}
+    return rep
+
+
 def plan_placement(best, slot, items, names, leaving, action, slot_stay, best_side=None):
     """Where the best copy goes for one slot: a move for the promoted keeper
     (action "move"), a copy for slot sync (action "copy"). The slot's image is
@@ -1868,6 +1985,7 @@ def undo(roots) -> int:
                 # A caption the tool copied to a kept image: remove it, but only
                 # if nobody has edited it since.
                 if dst.exists() and file_sha256(dst) == e.get("sha256"):
+                    assert_writable(dst)
                     os.chmod(dst, 0o666)             # a copy of a read-only file is read-only too
                     dst.unlink()
                     restored += 1
@@ -1906,6 +2024,12 @@ def main(argv=None) -> int:
                          "the sorted copy's place under its name; sorted captions are never touched; "
                          "a sorted copy wins a tie. Copies that match by features only, and pictures "
                          "held in several sorted folders, are listed for review and left alone")
+    ap.add_argument("--frozen", action="append", default=[], metavar="FOLDER",
+                    help="a reference folder that is never written to; repeatable. Its images are compared "
+                         "with the other folders, never with each other; a copy of a frozen image moves out "
+                         "of the other folders, the frozen image always stays, and nothing is written in or "
+                         "next to the frozen folder (its hashes are cached in frozen.json in the first "
+                         "folder's _duplicates)")
     ap.add_argument("--sorted-copies", choices=["keep", "one"], default="keep",
                     help="the same picture in several sorted folders: keep (default) keeps every "
                          "folder's copy and gives each the best copy; one keeps a single copy and "
@@ -1959,39 +2083,54 @@ def main(argv=None) -> int:
     wm_floor = min(WM_FLOOR, args.watermark_clean)
 
     roots, roles = [], []
-    for role, folders in ((0, args.folders), (1, args.sorted)):
+    for role, folders in ((UNSORTED, args.folders), (SORTED, args.sorted), (FROZEN, args.frozen)):
         for f in folders:
             p = Path(f).resolve()
             if not p.is_dir():
                 ap.error(f"not a folder: {f}")
             roots.append(p)
             roles.append(role)
-    if not roots:
-        ap.error("give at least one folder")
+    live_roots = [r for r, ro in zip(roots, roles, strict=True) if ro != FROZEN]
+    if not live_roots:
+        ap.error("give at least one folder to clean" + (" besides the --frozen folders" if args.frozen else ""))
     for a in roots:
         for b in roots:
             if a != b and b.is_relative_to(a):
                 ap.error(f"{b} is inside {a}; give only the outer folder")
     if len(set(roots)) != len(roots):
         ap.error("the same folder is given twice")
+    frozen_roots = [r for r, ro in zip(roots, roles, strict=True) if ro == FROZEN]
+    for r in live_roots:                    # the folders this run writes must stay clear of the frozen ones
+        for w in (out_dir(r), repl_dir(r)):
+            for f in frozen_roots:
+                if w == f or w.is_relative_to(f) or f.is_relative_to(w):
+                    ap.error(f"{w}, where the run writes for {r.name}, is or holds the frozen folder {f}")
+    FROZEN_ROOTS[:] = frozen_roots
+    skip_roots = {ri for ri, ro in enumerate(roles) if ro == FROZEN}
 
-    for r in roots:
+    for r in live_roots:
         claim_out(r, create=not args.undo)
         if args.watermark:
             claim_repl(r)
     if args.undo:
-        return undo(roots)
+        return undo(live_roots)
+    frozen_cache_path = out_dir(live_roots[0]) / FROZEN_CACHE_NAME
 
     t0 = time.time()
     items = scan(roots, DEFAULT_EXCLUDES + args.exclude, roles)
     print(f"{len(items)} image(s) in {len(roots)} folder(s)"
-          + (f", {sum(1 for it in items if it.role == 1)} of them in {len(args.sorted)} sorted folder(s)"
-             if args.sorted else ""))
+          + (f", {sum(1 for it in items if it.role == SORTED)} of them in {len(args.sorted)} sorted folder(s)"
+             if args.sorted else "")
+          + (f", {sum(1 for it in items if it.role == FROZEN)} of them in {len(args.frozen)} frozen folder(s)"
+             if args.frozen else ""))
     if not items:
         return 0
 
-    # 1. hashes, from cache where size and mtime are unchanged
-    caches = [load_cache(r) for r in roots]
+    # 1. hashes, from cache where size and mtime are unchanged; the frozen
+    #    folders' from frozen.json
+    frozen_cache = load_frozen_cache(live_roots) if args.frozen else {}
+    caches = [frozen_cache.get(str(r), {}) if ro == FROZEN else load_cache(r)
+              for r, ro in zip(roots, roles, strict=True)]
     todo = []
     for it in items:
         c = caches[it.root_idx].get(it.rel)
@@ -2011,10 +2150,10 @@ def main(argv=None) -> int:
     for k, it in enumerate(good):
         it.idx = k
     link_stems(good)
-    verified = load_verified(roots)
+    verified = load_verified(live_roots)
     edges = find_edges(good, args.match, verified, args.workers, args.gpu)
     if args.match == "loose":
-        save_verified(roots, good, verified)
+        save_verified(roots, good, verified, skip_roots)
     kinds = {}
     for kind, _ in edges.values():
         kinds[kind] = kinds.get(kind, 0) + 1
@@ -2037,16 +2176,17 @@ def main(argv=None) -> int:
         for i in idxs:
             if "error" in good[i].data["score_info"]:
                 print(f"  could not score, left in place: {good[i].path}: {good[i].data['score_info']['error']}")
-        if args.watermark:
-            detect_watermarks([good[i] for i in idxs if "error" not in good[i].data["score_info"]], wm_floor, wm_names)
+        if args.watermark:                  # a frozen copy always stays: no detection needed
+            detect_watermarks([good[i] for i in idxs if "error" not in good[i].data["score_info"]
+                               and good[i].role != FROZEN], wm_floor, wm_names)
 
     try:
         groups = plan_groups(good, edges, scorer, wm_thr)
     except WatermarkError as ex:
-        save_caches(roots, items)
+        save_caches(roots, items, roles, frozen_cache_path)
         print(f"{ex}\nNothing moved; the hashes and scores so far are cached.")
         return 2
-    save_caches(roots, items)
+    save_caches(roots, items, roles, frozen_cache_path)
 
     # 3. plan: decide every group, then choose every destination against the
     #    planned state. Move-outs are planned before promotions, because they
@@ -2100,7 +2240,7 @@ def main(argv=None) -> int:
         final_side = ({e.lower(): final.with_suffix(e) for e in d["promotion"]["exts"]} if d["promotion"]
                       else k.side_by_ext())
         d["copy_caption"] = []
-        for ext, src in caption_sources(set(final_side), d["losers"], good).items():
+        for ext, src in ({} if k.role == FROZEN else caption_sources(set(final_side), d["losers"], good)).items():
             cdst = final.with_suffix(src.suffix)
             d["copy_caption"].append((src, cdst))
             names.taken.add(cdst)
@@ -2129,11 +2269,13 @@ def main(argv=None) -> int:
                                          "watermark_conf": wm_conf(r.data, wm_names), "loser_idx": r.idx})
 
     plan = {"written": datetime.now().isoformat(timespec="seconds"), "match": args.match,
-            "folders": [str(r) for r, ro in zip(roots, roles) if ro == 0],
-            "sorted_folders": [str(r) for r, ro in zip(roots, roles) if ro == 1],
+            "folders": [str(r) for r, ro in zip(roots, roles) if ro == UNSORTED],
+            "sorted_folders": [str(r) for r, ro in zip(roots, roles) if ro == SORTED],
+            "frozen_folders": [str(r) for r in frozen_roots],
             "promote_margin": args.promote_margin, "sorted_copies": args.sorted_copies,
             **({"watermark": {"detectors": wm_names, "conf": args.watermark_conf, "clean": args.watermark_clean,
-                              "replacement_folders": [str(repl_dir(r)) for r in roots]}} if args.watermark else {}),
+                              "replacement_folders": [str(repl_dir(r)) for r in live_roots]}}
+               if args.watermark else {}),
             "groups": []}
     verdicts, layouts = {}, {}
     wm_both, wm_decided = [], []     # groups with a watermarked and a clean copy; those the watermark decided
@@ -2155,12 +2297,21 @@ def main(argv=None) -> int:
             rep["replacement"] = str(good[d["replacement"]["idx"]].path)
         return rep
 
+    frozen_of = {}                   # live image -> the frozen images it matches directly
+    if frozen_roots:
+        for a, b in edges:
+            ra, rb = good[a].role == FROZEN, good[b].role == FROZEN
+            if ra != rb:
+                frozen_of.setdefault(b if ra else a, []).append(a if ra else b)
+
     def copy_info(k, i, steps):
         it = good[i]
         p = int(bin(int(k.data["phash"], 16) ^ int(it.data["phash"], 16)).count("1"))
         dd = int(bin(int(k.data["dhash"], 16) ^ int(it.data["dhash"], 16)).count("1"))
         direct = edges.get((min(k.idx, i), max(k.idx, i)))
+        frozen_peers = [str(good[f].path) for f in frozen_of.get(i, ())]
         return {**describe(it, wm_thr), "exact": it.data["sha256"] == k.data["sha256"],
+                **({"matches_frozen": frozen_peers} if frozen_peers else {}),
                 "phash_distance": p, "dhash_distance": dd, "steps_from_kept": steps.get(i),
                 "match": direct[0] if direct else "through other copies",
                 **({"features": {x: direct[1][x] for x in ("inliers", "cover", "ncc") if x in direct[1]}}
@@ -2177,6 +2328,8 @@ def main(argv=None) -> int:
         elif rep.get("roles") == "sorted":
             lay = rep["layout"] + (" (a slot left as it is)" if "note" in rep else "")
             layouts[lay] = layouts.get(lay, 0) + 1
+        if d["frozen"]:
+            entry["frozen"] = [describe(good[i], wm_thr) for i in d["frozen"]]
         if d["skip"] is not None:
             entry["review"] = d["skip"]
             entry["members"] = [copy_info(k, i, d["steps"]) for i in d["losers"]]
@@ -2207,16 +2360,21 @@ def main(argv=None) -> int:
     n_sync = sum(len(d["syncs"]) for d in acted)
     n_left = sum(1 for d in acted for sl in d["slots"] if sl["action"].startswith("left"))
     n_out = sum(1 for d in acted for sl in d["slots"] if sl["action"].startswith("moves out"))
+    frozen_groups = [d for d in acted if d["report"].get("roles") == "frozen"]
+    n_frozen_out = sum(len(d["losers"]) for d in frozen_groups)
+    n_better = sum(1 for d in frozen_groups if "better_than_frozen" in d["report"])
     plan["summary"] = {"groups": len(groups), "copies_to_move": n_moves, "bytes_to_move": n_bytes,
                        "review_groups": len(skipped), "captions_copied_to_kept": len(caption_copies),
                        **({"mixed_verdicts": verdicts, "sorted_only_layouts": layouts,
                            "promotions": len(promotions), "promotions_renamed": n_ren, "slots_synced": n_sync,
                            "slots_left_as_they_are": n_left, "sorted_copies_out": n_out} if with_roles else {}),
+                       **({"frozen_groups": len(frozen_groups), "copies_of_frozen_to_move": n_frozen_out,
+                           "better_than_frozen": n_better} if frozen_roots else {}),
                        **({"groups_with_watermarked_and_clean": len(wm_both),
                            "groups_decided_by_the_watermark": len(wm_decided),
                            "replacement_copies": sum(len(d.get("repl_copies", [])) for d in acted)}
                           if args.watermark else {})}
-    for root in roots:
+    for root in live_roots:
         write_json(out_dir(root) / PLAN_NAME, plan)
     print(f"{len(groups)} group(s); {n_moves} worse cop{'y' if n_moves == 1 else 'ies'} to move, "
           f"{n_bytes / 1e6:.1f} MB"
@@ -2232,6 +2390,11 @@ def main(argv=None) -> int:
     if caption_copies:
         print(f"{len(caption_copies)} caption file(s) of moved copies are copied to kept images "
               f"that lack that caption")
+    if frozen_roots:
+        print(f"frozen: {len(frozen_groups)} group(s) hold a frozen copy; {n_frozen_out} "
+              f"cop{'y' if n_frozen_out == 1 else 'ies'} of frozen images move out"
+              + (f"; in {n_better} of them a moved copy is better than the frozen one "
+                 f"(better_than_frozen in the plan)" if n_better else ""))
     if with_roles:
         n_mixed = sum(verdicts.values())
         print(f"sorted/unsorted: {n_mixed} group(s) with copies in both"
@@ -2273,11 +2436,13 @@ def main(argv=None) -> int:
     #    then the sidecar actions of the promotions. A promotion is logged in the
     #    sorted root's log, after the move-out it depends on, so --undo replays
     #    the sequence in the right order.
-    moved = {r: [0, 0, 0, 0, 0, 0, 0] for r in roots}  # images, sidecars, bytes, captions copied, promoted in, synced, replacements
+    # per live root: images, sidecars, bytes, captions copied, promoted in, synced, replacements
+    moved = {r: [0, 0, 0, 0, 0, 0, 0] for r in live_roots}
     logs = {}
 
     def log_for(root):
         if root not in logs:
+            assert_writable(out_dir(root))
             out_dir(root).mkdir(parents=True, exist_ok=True)
             logs[root] = open(out_dir(root) / MOVES_NAME, "a", encoding="utf-8")
         return logs[root]
@@ -2291,6 +2456,7 @@ def main(argv=None) -> int:
     def copy_side(src: Path, dst: Path, root: Path, reason: str) -> bool:
         if dst.exists() or not src.exists():        # never overwrite a sidecar
             return False
+        assert_writable(dst)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         log(root, action="copy", **{"from": str(src), "to": str(dst)}, sha256=file_sha256(dst), reason=reason)
@@ -2367,6 +2533,7 @@ def main(argv=None) -> int:
                 if dst.exists():
                     dst = free_dest(dst, pc["exts"])
                     print(f"  planned name was taken, used {dst.name}: {dst}")
+                assert_writable(dst)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 log(slot.root, action="copy", **{"from": str(src), "to": str(dst)}, sha256=file_sha256(dst),

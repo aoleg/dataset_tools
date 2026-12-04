@@ -6,6 +6,8 @@ All folders that you give, with all their subfolders, form one pool. In each gro
 
 A folder can also be a curated collection, given with `--sorted`. Then a better copy from a raw folder moves into the collection, under the name of the copy it replaces, and the collection's captions and other sidecars stay as they are. See [Sorted folders](#sorted-folders).
 
+A folder can also be a frozen reference, given with `--frozen`, for example a finished dataset that new downloads are checked against. Nothing in a frozen folder is ever moved, renamed, deleted or written, and nothing is written next to it. A download that is a copy of a frozen image moves out of the download folder. See [Frozen folders](#frozen-folders).
+
 ## Install
 
 On Windows, run `install.bat`. It needs Python 3.10 or newer. It creates the shared `..\venv` folder when it is missing and installs Pillow, numpy, imagehash and OpenCV into it. It needs no GPU. The virtual environment is shared by all tools of this repository: it is the `venv` folder in the repository root, next to the tool folders, and each tool's `install.bat` installs only its own dependencies into it. Only `--watermark` needs more: the [watermark](../watermark/README.md) tool's `install.bat`, which brings torch, ultralytics, transformers and the detector into the same `venv`.
@@ -29,6 +31,7 @@ run.bat D:\data\downloads
 run.bat D:\data\posters D:\data\photos --dry-run
 run.bat D:\data\posters D:\data\photos --undo
 run.bat D:\data\downloads --sorted D:\data\collection --dry-run
+run.bat D:\data\downloads1 D:\data\downloads2 --frozen D:\data\dataset\part1 --frozen D:\data\dataset\part2 --dry-run
 ```
 
 You can also drop a folder onto `run.bat` in Explorer. There is no prompt: the tool scans, decides and moves. Use `--dry-run` first if you want to read the plan before anything moves.
@@ -39,6 +42,7 @@ You can also drop a folder onto `run.bat` in Explorer. There is no prompt: the t
 | `--dry-run` | off | write `hashes.json` and `plan.json`, move nothing |
 | `--undo` | off | move the files of the last run back to where they were, and remove the files it copied (a copied file that was edited since stays). Give the same folders and `--sorted` folders as the run. |
 | `--sorted FOLDER` | none | a curated folder whose subfolders are categories; can be given more than once. See [Sorted folders](#sorted-folders). |
+| `--frozen FOLDER` | none | a reference folder that is never written to; can be given more than once. Its images are compared with the other folders, never with each other. See [Frozen folders](#frozen-folders). |
 | `--sorted-copies` | `keep` | the same picture in several sorted folders: `keep` keeps every folder's copy and gives each the best copy; `one` keeps a single copy and moves the others out. See [Sorted folders](#sorted-folders). |
 | `--promote-margin X` | 1.0 | the score margin a copy from an unsorted folder needs, in the same bucket, to replace a copy in a sorted folder; a larger bucket always qualifies |
 | `--exclude NAME` | none | also skip folders with this name; can be given more than once |
@@ -142,7 +146,7 @@ Each screen shows the kept copy with a green frame and every moved copy, labelle
 | H | hide and show the help at the top |
 | Esc | exit; the choice on the current group is discarded |
 
-The help is shown at the top until you hide it. Your position and your decisions are saved in `compare\review.json` in the `_duplicates` folder of the first folder of the run, and the next launch resumes at the group you left. A group with a promotion or a slot sync (sorted folders) is shown but locked: undo the run to change it. A file that is no longer where the plan says is shown as a grey tile and cannot be chosen.
+The help is shown at the top until you hide it. Your position and your decisions are saved in `compare\review.json` in the `_duplicates` folder of the first folder of the run, and the next launch resumes at the group you left. A group with a promotion or a slot sync (sorted folders) is shown but locked: undo the run to change it. In a group with a frozen image (see [Frozen folders](#frozen-folders)) the frozen copy stays: a click on a moved copy keeps it too. A file that is no longer where the plan says is shown as a grey tile and cannot be chosen.
 
 ## Where the files go
 
@@ -158,6 +162,7 @@ Each `_duplicates` folder also holds:
 
 | file | content |
 |---|---|
+| `frozen.json` | only in the `_duplicates` folder of the first folder of a run with `--frozen`: the hashes and scores of the frozen folders, by frozen folder and relative path. See [Frozen folders](#frozen-folders). |
 | `hashes.json` | hashes and scores of every image of that folder; a second run reads them and processes only new or changed files. A file that a run moved or copied into a sorted folder is entered there too, so it is not hashed again. |
 | `verified.json` | feature-check results, keyed by the content of both images |
 | `plan.json` | a `summary` with the counts of the run, then every group: the kept copy, the moved copies with their destinations, the reason, the tier and score of each, the match details, and with sorted folders the role report, the `slots`, the `promote` and `sync` placements, or `review` and `members` for a group nothing moves in |
@@ -184,6 +189,30 @@ Nothing moves in a group when the unsorted copy and the sorted copy match by fea
 A sorted tree can hold one picture under several categories, and the copies can differ in quality. The default, `--sorted-copies keep`, keeps every folder's copy and gives each one the best copy of the group. In each folder one slot survives, the best copy in that folder, and a second copy in the same folder moves out as usual. Every surviving slot whose image matches the best copy by hash gets the best copy: the slot's own image moves to `_duplicates`, the best copy is placed under the slot's name, and the slot's sidecars stay, exactly as for a promotion. A slot that lacks a sidecar that the best copy has gets a copy of it. A slot whose image is byte-identical to the best copy is left as it is, and so is a slot whose image matches by features only; the plan says so under `slots`. With `--sorted-copies one` a single slot survives across all sorted folders, the one of the best copy, and the other sorted copies move to `_duplicates` together with their sidecars.
 
 The dry run shows the final name of every file, also the ` (N)` names. `--undo` needs the same `--sorted` arguments as the run.
+
+## Frozen folders
+
+A frozen folder is a reference, for example a cleaned dataset, that new downloads are checked against. Give it with `--frozen`, once per folder, and give the download folders as plain arguments (or with `--sorted`):
+
+```
+run.bat D:\data\downloads1 D:\data\downloads2 --frozen D:\data\dataset\part1 --frozen D:\data\dataset\part2 --dry-run
+```
+
+The rules:
+
+- A frozen image is never moved, renamed, deleted or written to, and nothing is written in a frozen folder or next to it: no `_duplicates` folder, no `_replacements` folder, no cache, no plan, no copied caption. Every move, copy and file write of the tool and of the review tool checks its path and stops the run before it touches a frozen folder.
+- Frozen images are compared with the images of the other folders only. Two frozen images are never compared, so copies inside the frozen folders are neither reported nor touched, and the frozen folders add no pair checks of their own.
+- A group of copies that holds a frozen image keeps the frozen image. Every other copy of the group moves out, with all its sidecars, to the `_duplicates` folder of its own folder, as described in [Where the files go](#where-the-files-go). This is so whatever the quality: a download that is larger or sharper than the frozen copy moves out too. The plan then marks the group with `better_than_frozen` (the moved copy is a bucket up, or `--promote-margin` or more higher in the same bucket), and the summary counts such groups, in case you want to upgrade the frozen copy by hand.
+- A copy in a `--sorted` folder that is a copy of a frozen image moves out too, with its sidecars. Nothing is promoted or synced in such a group.
+- Groups without a frozen image follow the usual rules, and so do copies among the download folders.
+- With `--watermark`, the frozen images are not run through the detectors, and no replacement copy is made in a group with a frozen image.
+- Any folder can be frozen, also a `_duplicates` folder of an earlier run. A frozen folder cannot be inside a download folder or hold one, and a folder whose `_duplicates` or `_replacements` folder would be a frozen folder is refused.
+
+The hashes and scores of the frozen images are cached in `frozen.json`, in the `_duplicates` folder of the first download folder of the run, keyed by frozen folder and relative path. The next run reads it from the `_duplicates` folder of every download folder of that run, so only new or changed frozen images are hashed again, also when the download folders come in another order. The feature check results of pairs of a frozen and a download image are kept in the download folder's `verified.json`, as usual.
+
+In `plan.json`, a group with a frozen image has `"roles": "frozen"`, its kept copy has `"role": "frozen"`, other frozen images of the group are listed under `frozen`, and every moved copy that matches a frozen image directly names it under `matches_frozen`. `plan.json` lists the frozen folders under `frozen_folders`. `--undo` needs only the download folders and the `--sorted` folders of the run; the `--frozen` folders can be given too and are ignored.
+
+In the review tool a group with a frozen image shows a note. The frozen copy cannot be replaced: a click on a moved copy chooses it to be kept too, so it returns to its place and the frozen copy stays.
 
 ## Watermarks
 

@@ -19,7 +19,9 @@ alone (again to return), H hides and shows the help, Esc exits and discards
 the choice on the current group.
 
 A group with a promotion or a slot sync (sorted folders) is shown but locked.
-A missing file is shown as a grey tile and cannot be chosen.
+In a group with a frozen copy (--frozen) the frozen copy never moves: a click
+on a moved copy keeps both. A missing file is shown as a grey tile and cannot
+be chosen.
 
 Usage:    python review.py <folder>        (any folder of the run)
           run.bat ... --review             opens it after a run
@@ -82,6 +84,7 @@ class Group:
         self.kept = set()
         self.touched = False
         self.locked = "promote" in entry or "sync" in entry
+        self.frozen = entry.get("roles") == "frozen"      # the kept copy is frozen and never moves
         self.note = entry.get("review") or entry.get("note")
         kinds = [ORDER.get(m.get("match"), 9) for m in entry.get("move", []) + entry.get("members", [])]
         self.kind = min(kinds) if kinds else 9
@@ -111,6 +114,7 @@ class Review:
             raise SystemExit(f"no plan: {self.plan_path}\nRun the tool first; the review reads the plan of the last run.")
         self.plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
         self.roots = [Path(p) for p in self.plan.get("folders", []) + self.plan.get("sorted_folders", [])]
+        dedup.FROZEN_ROOTS[:] = [Path(p) for p in self.plan.get("frozen_folders", [])]
         for r in self.roots:
             if r != folder and r.is_dir():
                 dedup.claim_out(r, create=False)
@@ -191,6 +195,8 @@ class Review:
         every other member in _duplicates. Returns the number of files moved."""
         if g.locked:
             return 0
+        if g.frozen and keeper != g.keeper:
+            raise RuntimeError("the kept copy is frozen and stays; a moved copy can only be kept too")
         old = g.keeper
         g.kept |= set(kept_add)
         g.kept.discard(keeper)
@@ -322,6 +328,11 @@ def run_ui(rv: Review, snapshot: str | None = None) -> int:
                 c.create_text(12, y, anchor="nw", fill="#ff9955", font=self.font,
                               text="Locked: this group has a promotion or a slot sync; undo the run to change it.")
                 y += self.line
+            elif g.frozen:
+                c.create_text(12, y, anchor="nw", fill="#ff9955", font=self.font,
+                              text="Frozen: the kept copy is in a frozen folder and never moves; "
+                                   "click a moved copy to keep it too.")
+                y += self.line
             elif g.note:
                 c.create_text(12, y, anchor="nw", text=f"Note: {g.note}", fill="#ff9955", font=self.font)
                 y += self.line
@@ -388,7 +399,7 @@ def run_ui(rv: Review, snapshot: str | None = None) -> int:
                     if m.orig == g.keeper:
                         self.pending, self.pending_both = None, False
                     else:
-                        self.pending, self.pending_both = m.orig, False
+                        self.pending, self.pending_both = m.orig, g.frozen
                     self.message = ""
                     self.render()
                     return
@@ -435,7 +446,7 @@ def run_ui(rv: Review, snapshot: str | None = None) -> int:
                 self.show_help = not self.show_help
                 self.render()
             elif k.lower() == "b":
-                if self.pending is not None:
+                if self.pending is not None and not self.group.frozen:
                     self.pending_both = not self.pending_both
                     self.render()
             elif k.lower() == "u":
