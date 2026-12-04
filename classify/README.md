@@ -70,7 +70,7 @@ The samples folder is training material only. Nothing in it is written to the ou
 6. Writes `plan.csv` and `report.txt` into `<output>\_classify\`, and with `--sheets` one contact sheet per output folder into `<output>\_classify\sheets\`. With `--dry-run` the run stops here.
 7. Creates the category folders and `_unsure` in the output folder and copies the files, or moves them with `--move`.
 
-The output folder must be empty before a real run, apart from its own `_classify` folder. A dry run has no such rule.
+The output folder must be empty before a real run, apart from its own `_classify` folder and folders that hold no files (such as an empty folder that another program keeps open). A dry run has no such rule.
 
 ## Reading the report
 
@@ -159,7 +159,7 @@ The output is a function of the dataset, the samples and the threshold. To run a
 | `--min-confidence X` | 0.7 | images below this confidence go to `_unsure` |
 | `--retrain [X]` | off | two passes: the first at confidence X (0.9 without a value), then retrain on the confident placements and score the unsure images again at `--min-confidence` |
 | `--extract CLASS` | off | move the images of this category out of the other folders of a classified output into `<category>\<origin>\`; repeat for several; needs `--samples` and `-o`, no `--dataset` |
-| `--no-unsure` | off | with `--extract`: leave the `_unsure` folder alone |
+| `--no-unsure` | off | place every image in its predicted category: the gates are still computed and the plan keeps them as the reason, but only undecodable images go to `_unsure`. Use it when the samples have categories for junk and off-topic images to catch what does not fit. With `--extract`: leave the `_unsure` folder alone |
 | `--isolation-pct X` | 0 | also send the X percent of images that are farthest from all others to `_unsure` (reason `isolated`); off at 0 |
 | `--sidecars EXT,EXT` | `all` | what travels with an image: `all` is every file of its name that is not an image; a list such as `.txt,.json` limits it to those extensions |
 | `--sheets` | off | write the contact sheets |

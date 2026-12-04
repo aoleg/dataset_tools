@@ -1088,10 +1088,13 @@ MOVES_NAME = "moves.jsonl"
 
 def output_is_empty(output: Path) -> bool:
     """True when the output root does not exist or holds nothing but the tool's own folders
-    (_classify, and the _embeddings cache an extraction leaves behind)."""
+    (_classify, and the _embeddings cache an extraction leaves behind) and folders without files.
+    An empty folder can be one that another program holds open, so it cannot be deleted."""
     if not output.exists():
         return True
-    return not any(p.name not in (RUN_DIRNAME, EMBED_DIRNAME) for p in output.iterdir())
+    return not any(p.name not in (RUN_DIRNAME, EMBED_DIRNAME)
+                   and (p.is_file() or any(q.is_file() for q in p.rglob("*")))
+                   for p in output.iterdir())
 
 
 def sidecar_dest_name(dest_name: str, sidecar_rel: str) -> str:
@@ -1227,7 +1230,9 @@ def parse_args(argv=None):
     ap.add_argument("--extract", action="append", default=[], metavar="CLASS",
                     help="move the images of this class out of the other folders of an already classified output "
                          "into <class>/<origin>/; may repeat; needs --samples and -o, no --dataset")
-    ap.add_argument("--no-unsure", action="store_true", help="with --extract: leave the _unsure folder alone")
+    ap.add_argument("--no-unsure", action="store_true",
+                    help="place every image in its predicted class, only undecodable ones go to _unsure; "
+                         "with --extract: leave the _unsure folder alone")
     ap.add_argument("--retrain", type=float, nargs="?", const=0.9, default=None, metavar="X",
                     help="two passes: first at confidence X (default 0.9), then retrain on the confident placements "
                          "and re-score the unsure images at --min-confidence")
@@ -1400,6 +1405,15 @@ def main(argv=None) -> int:
         for n in ts.class_names:
             rep(f"  {n:<{w}}  {per_pseudo[n]:>6}  {per_pass2[n]:>6}")
         rep(f"Pass 2 at min-confidence {args.min_confidence:g}: {placed2} of {rescored} unsure images placed")
+        rep()
+    if args.no_unsure:
+        # Every image that a gate held back goes to its predicted class; the plan keeps the gate as its reason.
+        forced = [d for d in decisions if d.folder == UNSURE_DIRNAME
+                  and d.reason in (REASON_DISAGREE, REASON_CONFIDENCE, REASON_ISOLATED)]
+        for d in forced:
+            d.folder = d.cls
+        rep(f"--no-unsure: {len(forced)} images that a gate held back are placed in their predicted class "
+            f"(the plan keeps the gate as their reason); only undecodable images go to {UNSURE_DIRNAME}")
         rep()
     assign_names(decisions)
     report_decisions(rep, decisions, stats, ts, strict if strict is not None else args.min_confidence,
