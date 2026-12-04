@@ -127,3 +127,35 @@ In a test on 2026-10-02 with three queries for historic photographs and 3 pages 
 ### Pace
 
 Each page request goes to every selected engine, so SearXNG sends many more upstream requests than one backend does. After that test run, Google answered "access denied" and SearXNG suspended its Google engine. SearXNG retries a suspended engine after a few minutes, for an "access denied" after 180 seconds by default, but Google can keep refusing for longer. For long runs, use a larger `--delay`, for example 10, and watch the "did not answer" lines.
+
+## Sidecars for captioning
+
+`sidecars.py` writes the search text of each downloaded image into `<stem>.txt` next to the image, for a captioning model to use as metadata. TagGUI, for example, puts the text of `<stem>.txt` into its prompt as `{tags}`. The script reads only `metadata.csv` and needs no package. Run it when the downloads into the folder are done:
+
+```
+..\venv\Scripts\python.exe sidecars.py posters
+..\venv\Scripts\python.exe sidecars.py posters --dry-run
+```
+
+| option | meaning |
+|---|---|
+| `--overwrite` | replace sidecars that exist; by default the script keeps them |
+| `--dry-run` | count, show the first five sidecars, and write nothing |
+| `--ext` | sidecar extension, `.txt` by default |
+
+A sidecar has one line for each search that found the image, in the form `query,folder,page,title`:
+
+```
+vintage travel poster,posters,3,Travel Poster Collection, Railway Art, 1930s
+historic poster,posters,similar,Railway posters of the 1930s
+```
+
+- The `ok` row of the image comes first, then its `duplicate` rows: other searches that found the same content. A line with the same query, folder and title as an earlier line is left out, also when the page differs.
+- `folder` is the folder of the query's group. A `duplicate` row logs the folder of the earlier copy; when the query has other rows in `metadata.csv`, all in one folder, the script uses that folder.
+- A search by image gets the query `search by image`. The path or URL of the sample image is not written.
+- Line breaks, tabs and runs of spaces become one space. The title is the last field and keeps its commas. A comma in the query or the folder becomes a semicolon, so the first three commas of a line are always the separators.
+- Rows with other statuses (filtered, failed, not an image) have no file and get no sidecar.
+
+The script finds each file by its name anywhere in the output folder. An image that you moved to another subfolder gets its sidecar where it is now, and an image that you deleted gets none. The `folder` field still names the group of the search, not the folder that the image is in now. At the end the script prints the number of sidecars written, the number kept because they exist, and the number of images that are no longer in the folder.
+
+The other tools of this repository treat `<stem>.txt` as a caption. `deduplicate`, `classify` and `pipeline` move or copy it with its image. The TagGUI command-line captioner reads it for `{tags}`, then replaces it with the new caption and keeps the original in `<folder>_backup`. `deduplicate` also prefers a copy with a caption when two copies are equal, and copies a caption next to a kept copy that has none. To keep the search text out of the folders that you deduplicate against, write the sidecars after `deduplicate`.
