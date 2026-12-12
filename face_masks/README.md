@@ -2,7 +2,7 @@
 
 Two tools that use the same YOLOv8 face detector:
 
-- `make_face_masks.py` (`run.bat`) makes per-image loss masks that hide faces from LoRA/LoKr training in [Ostris AI Toolkit](https://github.com/ostris/ai-toolkit). Point it at a folder of images; it writes a matching folder of mask PNGs, `_controls` inside the image folder by default.
+- `make_face_masks.py` (`run.bat`) makes per-image loss masks that hide faces from LoRA/LoKr training in [Ostris AI Toolkit](https://github.com/ostris/ai-toolkit). Point it at a folder of images; it reads the folder and its subfolders and writes a matching folder of mask PNGs for each one, `_controls` inside each image folder by default.
 - `face_extract.py` (`extract.bat`) cuts close-up face crops out of a folder of images and sorts them into 512, 768 and 1024 bucket folders, to make a face dataset for character training. See [face_extract.py: close-up face crops](#face_extractpy-close-up-face-crops).
 
 ## What the masks are for
@@ -14,10 +14,10 @@ The images themselves are untouched. The model still sees the face as input cont
 ## How it works
 
 1. Loads a YOLOv8 face detector (`face_yolov8m.pt` from the `Bingsu/adetailer` repo on Hugging Face; downloaded once and cached).
-2. For each image in the input folder, runs the detector and gets one bounding box per face.
+2. For each image in the input folder and its subfolders, runs the detector and gets one bounding box per face.
 3. Creates a white mask the size of the image and draws a black ellipse over each face box, enlarged by `--grow` (default 1.35, so a 35 % margin). With `--include-hair` the ellipse is also extended upward to cover hair.
 4. Blurs the mask edge by `--feather` pixels (default 12) so the transition from "ignored" to "trained" is gradual rather than a hard line across the collar.
-5. Saves `<mask_dir>/<image basename>.png` (`<mask_dir>` defaults to `<img_dir>\_controls`). When the image has a mask there already (any of `.jpg`, `.jpeg`, `.png`, `.webp`), the image is skipped, and with `--overwrite` the new mask goes over the one AI Toolkit reads, in that file's format (JPEG at quality 95). Images with no detected face get an all-white mask and are listed at the end so you can check them.
+5. Saves `<image basename>.png` in the `_controls` folder next to the image, or, when you give `<mask_dir>`, in `<mask_dir>` under the same subfolder path that the image has in `<img_dir>`. When the image has a mask there already (any of `.jpg`, `.jpeg`, `.png`, `.webp`), the image is skipped, and with `--overwrite` the new mask goes over the one AI Toolkit reads, in that file's format (JPEG at quality 95). Images with no detected face get an all-white mask and are listed at the end so you can check them.
 
 With `--preview <dir>` it also writes a copy of each image with the masked area tinted red, which is the quickest way to verify the detector did what you expect.
 
@@ -59,9 +59,13 @@ run.bat <img_dir> [<mask_dir>] [options]
 
 This is the same as `python make_face_masks.py ...` with the venv active.
 
-If you do not give `<mask_dir>`, the masks go into a `_controls` subfolder of `<img_dir>`, which the script creates if it does not exist. You can also drop an image folder onto `run.bat` in Explorer to get this result.
+The script reads `<img_dir>` and all its subfolders. It does not enter folders whose name starts with a dot, `_controls` folders, the `masks` folders of an earlier run, or the mask and preview folders of the run when they are inside `<img_dir>`. `<img_dir>` itself does not need to hold images.
 
-The name `_controls` matters. AI Toolkit trains every image under a dataset folder, in every subfolder whose name does not start with a dot, so masks in any other subfolder are trained as images. The one subfolder it never trains is `_controls`, where it keeps the control images it makes itself (since its commit 96ba2fd of 2025-04-09); those are named `<image name>.<type>.<ext>` and do not clash with the masks. Until 2026-10-11 the default was `masks`. When `<img_dir>\masks` holds only PNG files and you do not give `<mask_dir>`, the script renames it to `_controls` (or moves its files there when `_controls` exists, never over a file), so the masks are not made again. remove_borders and the pipeline rename the old `masks` folders of a whole dataset the same way.
+If you give `<mask_dir>`, it gets the same subfolder structure as `<img_dir>`: the mask of `<img_dir>\a\b\photo.jpg` is `<mask_dir>\a\b\photo.png`. The script creates `<mask_dir>` and the subfolders that hold masks; `<mask_dir>` does not need to exist or to hold anything. A folder given with `--preview` gets the same structure.
+
+If you do not give `<mask_dir>`, each folder that holds images gets its own `_controls` subfolder with the masks of its images. You can also drop an image folder onto `run.bat` in Explorer to get this result.
+
+The name `_controls` matters. AI Toolkit trains every image under a dataset folder, in every subfolder whose name does not start with a dot, so masks in any other subfolder are trained as images. The one subfolder it never trains is `_controls`, where it keeps the control images it makes itself (since its commit 96ba2fd of 2025-04-09); those are named `<image name>.<type>.<ext>` and do not clash with the masks. Until 2026-10-11 the default was `masks`. When `<img_dir>\masks` holds only mask files and you do not give `<mask_dir>`, the script renames it to `_controls` (or moves its files there when `_controls` exists, never over a file), so the masks are not made again. It does the same for a `masks` folder in a subfolder when that folder holds a mask with the name of an image next to it. remove_borders and the pipeline rename the old `masks` folders of a whole dataset the same way.
 
 Examples:
 
@@ -70,7 +74,7 @@ run.bat D:\data\studio
 run.bat D:\data\studio D:\data\studio_masks --preview D:\data\studio_preview --include-hair
 ```
 
-The first command writes the masks to `D:\data\studio\_controls`.
+The first command writes the masks to `D:\data\studio\_controls`, and those of `D:\data\studio\outdoor` to `D:\data\studio\outdoor\_controls`. The second command writes them to `D:\data\studio_masks` and `D:\data\studio_masks\outdoor`.
 
 Options:
 
@@ -96,7 +100,7 @@ datasets:
     mask_min_value: 0.2
 ```
 
-With the default mask location, set `mask_path: D:\data\studio\_controls`. A mask folder elsewhere, such as `D:\data\studio_masks`, works the same; do not put it into the dataset folder under another name, or AI Toolkit trains the masks as images. A dataset with subfolders has one `_controls` folder per subfolder, and `mask_path` names one folder, so give each subfolder its own dataset entry, or flatten the dataset first (flatten_dataset moves the masks into one `_controls` folder).
+With the default mask location, set `mask_path: D:\data\studio\_controls`. A mask folder elsewhere, such as `D:\data\studio_masks`, works the same; do not put it into the dataset folder under another name, or AI Toolkit trains the masks as images. A dataset with subfolders has one mask folder per subfolder (its `_controls`, or its subfolder of `<mask_dir>`), and `mask_path` names one folder, which AI Toolkit does not search any deeper, so give each subfolder its own dataset entry, or flatten the dataset first (flatten_dataset moves the masks into one `_controls` folder).
 
 AI Toolkit finds each mask by the image's basename inside `mask_path`, trying `.jpg`, `.jpeg`, `.png` and `.webp` in this order, so a `.jpg` mask shadows a `.png` mask of the same name (the script lists such shadowed masks at the end; delete them), converts it to grayscale, resizes it to the training bucket, and remaps it so that white = 1.0 and black = `mask_min_value`. A `mask_min_value` of 0 removes the face from the loss entirely; 0.1–0.2 leaves a little signal so the model keeps learning that a face belongs there without learning whose it is.
 

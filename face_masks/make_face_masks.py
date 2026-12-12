@@ -2,8 +2,9 @@
 """
 Generate ai-toolkit loss masks that suppress faces.
 
-For every image in IMG_DIR, writes MASK_DIR/<same basename>.png
-(MASK_DIR defaults to IMG_DIR/_controls; set mask_path to that folder):
+For every image in IMG_DIR and its subfolders, writes <same basename>.png:
+into the _controls folder next to the image (set mask_path to that folder),
+or, with MASK_DIR, into MASK_DIR/<the image's subfolder of IMG_DIR>:
   white (255) everywhere  -> full loss
   black (0) over faces    -> loss scaled to dataset mask_min_value
 Faces are covered by a soft-edged ellipse grown by --grow around the detected box.
@@ -212,6 +213,47 @@ def move_old_masks(old: str, new: str) -> None:
         print(f"moved the masks of {old} into {new}")
 
 
+def is_old_masks_dir(d: str) -> bool:
+    """A masks folder of an earlier run: it holds a mask file named like an
+    image in the folder above. A folder of images that is only named masks is
+    not one."""
+    up = os.path.dirname(d)
+    try:
+        stems = {os.path.splitext(f)[0].lower() for f in os.listdir(up)
+                 if os.path.splitext(f)[1].lower() in IMG_EXTS and os.path.isfile(os.path.join(up, f))}
+        return any(os.path.splitext(f)[1].lower() in MASK_EXTS and os.path.splitext(f)[0].lower() in stems
+                   for f in os.listdir(d))
+    except OSError:
+        return False
+
+
+def image_folders(img_dir: str, skip=(), move_old: bool = False):
+    """Yield (folder, image file names) for img_dir and every folder under it
+    that holds images; folder is the path from img_dir, "" for img_dir itself.
+
+    Not entered: folders whose name starts with a dot (AI Toolkit does not
+    train them), _controls folders, the masks folders of an earlier run (with
+    move_old they are renamed to _controls first) and the folders in skip (the
+    mask and preview folders of this run, when they lie inside img_dir)."""
+    skip = {os.path.normcase(os.path.abspath(p)) for p in skip if p}
+    for dirpath, dirnames, filenames in os.walk(img_dir):
+        keep = []
+        for d in sorted(dirnames, key=str.lower):
+            path = os.path.join(dirpath, d)
+            if d.startswith(".") or d.lower() == MASKS_DIRNAME or os.path.normcase(os.path.abspath(path)) in skip:
+                continue
+            if d.lower() == OLD_MASKS_DIRNAME and is_old_masks_dir(path):
+                if move_old:
+                    move_old_masks(path, os.path.join(dirpath, MASKS_DIRNAME))
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        files = sorted(f for f in filenames if os.path.splitext(f)[1].lower() in IMG_EXTS)
+        if files:
+            rel = os.path.relpath(dirpath, img_dir)
+            yield ("" if rel == os.curdir else rel), files
+
+
 def existing_masks(mask_dir: str) -> dict:
     """stem (lower case) -> the mask files of that stem in mask_dir, the one
     AI Toolkit reads first."""
@@ -239,7 +281,9 @@ def save_mask(mask, path: str) -> None:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("img_dir")
-    ap.add_argument("mask_dir", nargs="?", default=None, help="output dir for masks (default: <img_dir>/_controls)")
+    ap.add_argument("mask_dir", nargs="?", default=None,
+                    help="output dir for masks; the subfolders of img_dir are made again inside it "
+                         "(default: a _controls folder inside each image folder)")
     ap.add_argument("--grow", type=float, default=1.35, help="scale factor on the detected face box")
     ap.add_argument("--feather", type=int, default=12, help="Gaussian blur radius in px for the mask edge")
     ap.add_argument("--conf", type=float, default=0.3, help="detector confidence threshold")
@@ -253,55 +297,64 @@ def main():
 
     if not os.path.isdir(args.img_dir):
         sys.exit(f"not a directory: {args.img_dir}")
-    if args.mask_dir is None:
-        args.mask_dir = os.path.join(args.img_dir, MASKS_DIRNAME)
-        move_old_masks(os.path.join(args.img_dir, OLD_MASKS_DIRNAME), args.mask_dir)
-        print(f"mask_dir not given, writing masks to {args.mask_dir}")
+    # The subfolders of img_dir are read too. With mask_dir the masks of
+    # <img_dir>/<sub> go to <mask_dir>/<sub>; without it every image folder gets
+    # its own _controls, as the other dataset tools expect.
+    default_dir = args.mask_dir is None
+    if default_dir:
+        move_old_masks(os.path.join(args.img_dir, OLD_MASKS_DIRNAME), os.path.join(args.img_dir, MASKS_DIRNAME))
+        print(f"mask_dir not given, the masks of each image folder go into its {MASKS_DIRNAME} subfolder")
 
-    os.makedirs(args.mask_dir, exist_ok=True)
-    if args.preview:
-        os.makedirs(args.preview, exist_ok=True)
-
-    files = sorted(
-        f for f in os.listdir(args.img_dir) if os.path.splitext(f)[1].lower() in IMG_EXTS
-    )
-    if not files:
-        sys.exit(f"no images in {args.img_dir}")
+    folders = list(image_folders(args.img_dir, skip=(args.mask_dir, args.preview), move_old=default_dir))
+    total = sum(len(files) for _, files in folders)
+    if not total:
+        sys.exit(f"no images in {args.img_dir} or its subfolders")
 
     model = load_model(args.model)
     options = {"conf": args.conf, "grow": args.grow, "feather": args.feather, "include_hair": args.include_hair,
                "invert": args.invert, "model": model}
     no_face, shadowed = [], []
-    existing = existing_masks(args.mask_dir)
-    for i, f in enumerate(files, 1):
-        stem = os.path.splitext(f)[0]
-        found = existing.get(stem.lower(), [])
-        if found and not args.overwrite:
-            continue
-        out = os.path.join(args.mask_dir, found[0] if found else stem + ".png")
-        shadowed += found[1:]
-        img = ImageOps.exif_transpose(Image.open(os.path.join(args.img_dir, f))).convert("RGB")
-        array = np.asarray(img)
-        p = plan(array, None, options)
-        boxes = p["boxes"]
-        if not boxes:
-            no_face.append(f)
-        mask = Image.fromarray(apply(array, p))
-        save_mask(mask, out)
-        if args.preview:
-            red = Image.new("RGB", img.size, (255, 0, 0))
-            alpha = ImageOps.invert(mask).point(lambda v: int(v * 0.55))
-            prev = img.copy()
-            prev.paste(red, (0, 0), alpha)
-            prev.save(os.path.join(args.preview, stem + ".jpg"), quality=85)
-        print(f"[{i}/{len(files)}] {f}: {len(boxes)} face(s)", flush=True)
+    i = 0
+    for rel, files in folders:
+        src_dir = os.path.join(args.img_dir, rel)
+        out_dir = os.path.join(src_dir, MASKS_DIRNAME) if default_dir else os.path.join(args.mask_dir, rel)
+        existing = existing_masks(out_dir)
+        made = False
+        for f in files:
+            i += 1
+            stem = os.path.splitext(f)[0]
+            found = existing.get(stem.lower(), [])
+            if found and not args.overwrite:
+                continue
+            if not made:
+                os.makedirs(out_dir, exist_ok=True)
+                if args.preview:
+                    os.makedirs(os.path.join(args.preview, rel), exist_ok=True)
+                made = True
+            out = os.path.join(out_dir, found[0] if found else stem + ".png")
+            shadowed += [os.path.join(out_dir, m) for m in found[1:]]
+            img = ImageOps.exif_transpose(Image.open(os.path.join(src_dir, f))).convert("RGB")
+            array = np.asarray(img)
+            p = plan(array, None, options)
+            boxes = p["boxes"]
+            if not boxes:
+                no_face.append(os.path.join(rel, f))
+            mask = Image.fromarray(apply(array, p))
+            save_mask(mask, out)
+            if args.preview:
+                red = Image.new("RGB", img.size, (255, 0, 0))
+                alpha = ImageOps.invert(mask).point(lambda v: int(v * 0.55))
+                prev = img.copy()
+                prev.paste(red, (0, 0), alpha)
+                prev.save(os.path.join(args.preview, rel, stem + ".jpg"), quality=85)
+            print(f"[{i}/{total}] {os.path.join(rel, f)}: {len(boxes)} face(s)", flush=True)
 
     if shadowed:
         print()
         print(f"{len(shadowed)} older mask(s) with the name of a newer one and another extension; "
               f"AI Toolkit never reads them (it takes {', '.join(MASK_EXTS)} in this order), delete them:")
         for f in shadowed:
-            print("  ", os.path.join(args.mask_dir, f))
+            print("  ", f)
 
     if no_face:
         colour = "black: nothing in it is trained" if args.invert else "white"

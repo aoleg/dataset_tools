@@ -4,7 +4,9 @@ chcp 65001 >nul
 title Face Masks
 
 rem Usage: run.bat <img_dir> [mask_dir] [options]
-rem A folder dropped onto this file gets its masks in <folder>\masks.
+rem The subfolders of img_dir are read too; mask_dir gets the same subfolders.
+rem A folder dropped onto this file gets its masks in <folder>\_controls,
+rem and each of its subfolders in its own _controls.
 
 rem Keep the window open at the end when started by double-click or drag-and-drop
 rem (set NOPAUSE=1 to skip).
