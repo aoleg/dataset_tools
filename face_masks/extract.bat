@@ -4,7 +4,8 @@ chcp 65001 >nul
 title Face Extract
 
 rem Usage: extract.bat <img_dir> [out_dir] [options]
-rem A folder dropped onto this file gets its face crops in <folder>\faces\<tier>.
+rem The subfolders of img_dir are read too; each tier folder gets the same subfolders.
+rem A folder dropped onto this file gets its face crops in <folder>_faces\<tier>.
 
 rem Keep the window open at the end when started by double-click or drag-and-drop
 rem (set NOPAUSE=1 to skip).

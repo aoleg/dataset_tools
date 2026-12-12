@@ -227,14 +227,15 @@ def is_old_masks_dir(d: str) -> bool:
         return False
 
 
-def image_folders(img_dir: str, skip=(), move_old: bool = False):
+def image_folders(img_dir: str, skip=(), move_old: bool = False, prune=None):
     """Yield (folder, image file names) for img_dir and every folder under it
     that holds images; folder is the path from img_dir, "" for img_dir itself.
 
     Not entered: folders whose name starts with a dot (AI Toolkit does not
     train them), _controls folders, the masks folders of an earlier run (with
-    move_old they are renamed to _controls first) and the folders in skip (the
-    mask and preview folders of this run, when they lie inside img_dir)."""
+    move_old they are renamed to _controls first), the folders in skip (the
+    mask and preview folders of this run, when they lie inside img_dir) and
+    the folders that prune(path) is true for."""
     skip = {os.path.normcase(os.path.abspath(p)) for p in skip if p}
     for dirpath, dirnames, filenames in os.walk(img_dir):
         keep = []
@@ -245,6 +246,8 @@ def image_folders(img_dir: str, skip=(), move_old: bool = False):
             if d.lower() == OLD_MASKS_DIRNAME and is_old_masks_dir(path):
                 if move_old:
                     move_old_masks(path, os.path.join(dirpath, MASKS_DIRNAME))
+                continue
+            if prune is not None and prune(path):
                 continue
             keep.append(d)
         dirnames[:] = keep

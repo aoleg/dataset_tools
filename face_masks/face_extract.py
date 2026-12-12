@@ -2,7 +2,8 @@
 """
 Cut close-up face crops out of a folder of images, for character training.
 
-For every face detected in IMG_DIR, writes OUT_DIR/<tier>/<basename>_face<N>.png
+For every face detected in IMG_DIR and its subfolders, writes
+OUT_DIR/<tier>/<the image's subfolder of IMG_DIR>/<basename>_face<N>.png
 (OUT_DIR defaults to IMG_DIR_faces next to IMG_DIR; <tier> is 512, 768 or 1024).
 The default is next to IMG_DIR, not inside it, because a trainer that reads all
 subfolders (Ostris AI Toolkit trains every subfolder whose name does not start
@@ -31,7 +32,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageOps
 
-from make_face_masks import DEFAULT_MODEL, IMG_EXTS, face_boxes, face_region, load_model
+from make_face_masks import DEFAULT_MODEL, face_boxes, face_region, image_folders, load_model
 
 # ---------------------------------------------------------------------------
 # Buckets. Copied from k2prep.py (../k2prep), which ports
@@ -194,11 +195,19 @@ OLD_OUT_DIRNAME = "faces"      # the default output inside <img_dir> until 2026-
 OUT_NAME = re.compile(r"^(?P<stem>.+)_face\d+\.(png|jpg)$", re.IGNORECASE)
 
 
-def existing_outputs(out_dir: str):
-    """stem -> list of output paths already written by an earlier run."""
+def is_old_out_dir(d: str) -> bool:
+    """A faces folder of an earlier run inside an image folder: it is named
+    faces and holds a tier folder. Its crops are not cut again."""
+    return (os.path.basename(d).lower() == OLD_OUT_DIRNAME
+            and any(os.path.isdir(os.path.join(d, str(tier))) for tier in TIERS))
+
+
+def existing_outputs(out_dir: str, rel: str = ""):
+    """stem -> list of output paths already written by an earlier run, for the
+    images of the folder rel of img_dir ("" for img_dir itself)."""
     found = defaultdict(list)
     for tier in TIERS:
-        d = os.path.join(out_dir, str(tier))
+        d = os.path.join(out_dir, str(tier), rel)
         if not os.path.isdir(d):
             continue
         for f in os.listdir(d):
@@ -211,7 +220,9 @@ def existing_outputs(out_dir: str):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("img_dir")
-    ap.add_argument("out_dir", nargs="?", default=None, help="output dir (default: <img_dir>_faces next to <img_dir>)")
+    ap.add_argument("out_dir", nargs="?", default=None,
+                    help="output dir; the subfolders of img_dir are made again inside each tier folder "
+                         "(default: <img_dir>_faces next to <img_dir>)")
     ap.add_argument("--fill", type=float, default=0.5,
                     help="preferred share of the crop covered by the face and hair area")
     ap.add_argument("--min-fill", type=float, default=0.25,
@@ -248,20 +259,25 @@ def main():
             print(f"moved {old} out of the image folder, to {args.out_dir}")
         print(f"out_dir not given, writing faces to {args.out_dir}")
 
-    files = sorted(
-        f for f in os.listdir(args.img_dir) if os.path.splitext(f)[1].lower() in IMG_EXTS
-    )
-    if not files:
-        sys.exit(f"no images in {args.img_dir}")
+    # The subfolders of img_dir are read too: the crops of <img_dir>/<sub> go to
+    # <out_dir>/<tier>/<sub>, so each tier folder stays one dataset of one size.
+    folders = list(image_folders(args.img_dir, skip=(args.out_dir,), prune=is_old_out_dir))
+    total = sum(len(files) for _, files in folders)
+    if not total:
+        sys.exit(f"no images in {args.img_dir} or its subfolders")
 
-    done = existing_outputs(args.out_dir)
     model = load_model(args.model)
     per_tier = Counter()
     skipped = []            # (file, face number, reason)
     no_face = []
     already = 0
-    for i, f in enumerate(files, 1):
-        stem = os.path.splitext(f)[0]
+    todo = [(rel, f) for rel, files in folders for f in files]
+    done, done_rel = {}, None
+    for i, (rel, name) in enumerate(todo, 1):
+        if rel != done_rel:
+            done, done_rel = existing_outputs(args.out_dir, rel), rel
+        f = os.path.join(rel, name)                  # as the messages name the image
+        stem = os.path.splitext(name)[0]
         if stem in done:
             if not args.overwrite:
                 already += 1
@@ -274,7 +290,7 @@ def main():
         all_boxes = sorted(face_boxes(model, img, args.conf), key=box_area, reverse=True)
         if not all_boxes:
             no_face.append(f)
-            print(f"[{i}/{len(files)}] {f}: no face", flush=True)
+            print(f"[{i}/{total}] {f}: no face", flush=True)
             continue
         boxes = all_boxes[:1] if args.largest_only else all_boxes
 
@@ -297,7 +313,7 @@ def main():
             out = img.crop(crop)
             if not args.keep_size:
                 out = out.resize(bucket, Image.LANCZOS)
-            tier_dir = os.path.join(args.out_dir, str(tier))
+            tier_dir = os.path.join(args.out_dir, str(tier), rel)
             os.makedirs(tier_dir, exist_ok=True)
             path = os.path.join(tier_dir, f"{stem}_face{n}.{args.format}")
             if args.format == "jpg":
@@ -306,7 +322,7 @@ def main():
                 out.save(path)
             per_tier[tier] += 1
             results.append(f"face{n} -> {tier} {bucket[0]}x{bucket[1]} (fill {actual:.0%})")
-        print(f"[{i}/{len(files)}] {f}: " + "; ".join(results), flush=True)
+        print(f"[{i}/{total}] {f}: " + "; ".join(results), flush=True)
 
     print(f"\nWritten: " + ", ".join(f"{t}: {per_tier[t]}" for t in TIERS)
           + f"  (total {sum(per_tier.values())})")

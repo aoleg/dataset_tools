@@ -3,7 +3,7 @@
 Two tools that use the same YOLOv8 face detector:
 
 - `make_face_masks.py` (`run.bat`) makes per-image loss masks that hide faces from LoRA/LoKr training in [Ostris AI Toolkit](https://github.com/ostris/ai-toolkit). Point it at a folder of images; it reads the folder and its subfolders and writes a matching folder of mask PNGs for each one, `_controls` inside each image folder by default.
-- `face_extract.py` (`extract.bat`) cuts close-up face crops out of a folder of images and sorts them into 512, 768 and 1024 bucket folders, to make a face dataset for character training. See [face_extract.py: close-up face crops](#face_extractpy-close-up-face-crops).
+- `face_extract.py` (`extract.bat`) cuts close-up face crops out of a folder of images and its subfolders and sorts them into 512, 768 and 1024 bucket folders, to make a face dataset for character training. See [face_extract.py: close-up face crops](#face_extractpy-close-up-face-crops).
 
 ## What the masks are for
 
@@ -119,7 +119,9 @@ With `--invert` the same setting applies to everything except the faces. This is
 extract.bat <img_dir> [<out_dir>] [options]
 ```
 
-For every face found in `<img_dir>`, it writes one crop to `<out_dir>\<tier>\<image basename>_face<N>.png`. `<out_dir>` defaults to `<img_dir>_faces` next to `<img_dir>` (not inside it, where a trainer that reads subfolders would train the crops with the dataset; an `<img_dir>\faces` folder from before 2026-10-11 is moved there on the next run without `<out_dir>`), and `<tier>` is `512`, `768` or `1024`. `N` counts the faces of one image from the largest down. You can also drop an image folder onto `extract.bat` in Explorer.
+For every face found in `<img_dir>` and its subfolders, it writes one crop to `<out_dir>\<tier>\<image basename>_face<N>.png`. `<out_dir>` defaults to `<img_dir>_faces` next to `<img_dir>` (not inside it, where a trainer that reads subfolders would train the crops with the dataset; an `<img_dir>\faces` folder from before 2026-10-11 is moved there on the next run without `<out_dir>`), and `<tier>` is `512`, `768` or `1024`. `N` counts the faces of one image from the largest down. You can also drop an image folder onto `extract.bat` in Explorer.
+
+The subfolder structure of `<img_dir>` is made again inside each tier folder: the crops of `<img_dir>\a\b\photo.jpg` go to `<out_dir>\<tier>\a\b`. So each tier folder stays one dataset of one size, which a trainer that reads subfolders can take as a whole. The script does not enter folders whose name starts with a dot, the `_controls` and `masks` folders of the mask tool, `<out_dir>` when it is inside `<img_dir>`, or a `faces` folder of an earlier run in a subfolder (one that holds a `512`, `768` or `1024` folder). `<img_dir>` itself does not need to hold images.
 
 Example:
 
@@ -127,7 +129,7 @@ Example:
 extract.bat D:\data\alice --largest-only
 ```
 
-This writes to `D:\data\alice_faces\512`, `D:\data\alice_faces\768` and `D:\data\alice_faces\1024`.
+This writes to `D:\data\alice_faces\512`, `D:\data\alice_faces\768` and `D:\data\alice_faces\1024`. The crops of `D:\data\alice\outdoor` go to `D:\data\alice_faces\512\outdoor`, and the same in the other tier folders.
 
 ### How a crop is made
 
@@ -159,7 +161,7 @@ At the end the tool prints the number of crops per tier, each skipped face with 
 | `--format` | png | `png` or `jpg` (quality 95) |
 | `--overwrite` | off | process images that already have crops again; their old crops are deleted first, in all tier folders |
 
-Without `--overwrite`, an image that already has a crop in any tier folder is not processed again. An image whose faces were all skipped has no crop, so it is processed again on the next run.
+Without `--overwrite`, an image that already has a crop in any tier folder (under its own subfolder path) is not processed again. An image whose faces were all skipped has no crop, so it is processed again on the next run.
 
 ### Notes
 
