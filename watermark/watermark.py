@@ -7,7 +7,11 @@ watermarks; the boxes, grown by --dilate, are painted out with LaMa in a
 window of context around each one, so only the watermark pixels change. With
 --trim the largest watermark-free rectangle is cut out instead, losslessly for
 JPEG (whole DCT blocks), when it keeps at least --trim-min-keep of the image;
-otherwise the image is painted. Output goes to <folder>_watermark_removed next
+otherwise the image is painted. With --adaptive-trim the watermarks at the
+border are cut off, each side at most --trim-max-cut of the width or height
+and at least --trim-min-keep of the image kept in all, and the watermarks
+further in are painted, in the cut image when it was cut; a trim with nothing
+left to paint is lossless for JPEG as above. Output goes to <folder>_watermark_removed next
 to the folder (or --out), with the same relative paths: images without a
 watermark are copied unchanged with their sidecars (the other files of their
 folder with their stem: captions, caches, ...), painted JPEGs are written
@@ -28,7 +32,8 @@ fancyfeast's joycaption-watermark-detection space is used. Inpainting: the
 big-lama TorchScript model of simple-lama-inpainting, fetched on first use.
 
 Usage:    python watermark.py <folder> [<folder> ...] [--out DIR] [--conf 0.1] [--dilate 15]
-          [--trim [--trim-min-keep 0.5]] [--max-size 2048] [--png] [--skip-clean]
+          [--trim [--trim-min-keep 0.5] | --adaptive-trim [--trim-max-cut 0.2] [--trim-min-keep 0.7]]
+          [--max-size 2048] [--png] [--skip-clean]
           [--dry-run [--previews]] [--overwrite] [--detector dino3|yolo11] [--threads N]
           python watermark.py --fetch-models
 Install:  install.bat (torch from the PyTorch CUDA index, ultralytics, transformers, Pillow, numpy, OpenCV, jpeglib)
@@ -103,6 +108,8 @@ DEFAULT_CONF = 0.1
 DEFAULT_DILATE = 15
 DEFAULT_MAX_SIZE = 2048                           # longest side of a LaMa window; larger windows are scaled down
 DEFAULT_TRIM_MIN_KEEP = 0.5                       # a trim must keep this share of the image, else the image is painted
+DEFAULT_ADAPTIVE_MIN_KEEP = 0.7                   # the same for --adaptive-trim
+DEFAULT_TRIM_MAX_CUT = 0.2                        # --adaptive-trim cuts at most this share of a side's length
 MAX_TRIM_BOXES = 20                               # more boxes than this is a tiled watermark: no useful rectangle
 CONTEXT_MIN = 128                                 # px of context around a watermark for LaMa, at least
 JPEG_QUALITY = 97
@@ -347,6 +354,60 @@ def largest_clear_rect(boxes, width: int, height: int, max_boxes: int = MAX_TRIM
     return [int(L[best]), int(T[best]), int(R[best]), int(B[best])] if area[best] > 0 else None
 
 
+def adaptive_trim_rect(boxes, width: int, height: int, max_cut: float = DEFAULT_TRIM_MAX_CUT,
+                       min_keep: float = DEFAULT_ADAPTIVE_MIN_KEEP, max_boxes: int = MAX_TRIM_BOXES):
+    """The trim of --adaptive-trim: [x0, y0, x1, y1], or None when no trim
+    takes a watermark away. Each side is cut at most max_cut of the width or
+    height, and only to the far edge of a box, so only the boxes at the
+    border can go; the boxes the rectangle still holds are painted. Of the
+    rectangles that keep min_keep of the image, the one that leaves the
+    least watermark area to paint wins, the larger one on a tie, so the
+    whole image wins when no cut takes a box away. A tiled watermark (more
+    than max_boxes boxes) is never trimmed."""
+    boxes = np.asarray([b[:4] for b in boxes], dtype=np.int64).reshape(-1, 4)
+    if not len(boxes) or len(boxes) > max_boxes:
+        return None
+    cut_x, cut_y = max_cut * width, max_cut * height
+    lefts = np.r_[0, boxes[boxes[:, 2] <= cut_x, 2]]
+    rights = np.r_[width, boxes[width - boxes[:, 0] <= cut_x, 0]]
+    tops = np.r_[0, boxes[boxes[:, 3] <= cut_y, 3]]
+    bottoms = np.r_[height, boxes[height - boxes[:, 1] <= cut_y, 1]]
+    L, R, T, B = (a.ravel() for a in np.meshgrid(lefts, rights, tops, bottoms, indexing="ij"))
+    area = np.clip(R - L, 0, None) * np.clip(B - T, 0, None)
+    ix = np.clip(np.minimum(R[:, None], boxes[:, 2][None]) - np.maximum(L[:, None], boxes[:, 0][None]), 0, None)
+    iy = np.clip(np.minimum(B[:, None], boxes[:, 3][None]) - np.maximum(T[:, None], boxes[:, 1][None]), 0, None)
+    painted = (ix * iy).sum(axis=1)
+    total = width * height
+    score = painted * (total + 1) - area                  # the least left to paint, then the most kept
+    score[area < min_keep * total] = np.iinfo(np.int64).max
+    best = int(score.argmin())
+    rect = [int(L[best]), int(T[best]), int(R[best]), int(B[best])]
+    if score[best] == np.iinfo(np.int64).max or rect == [0, 0, width, height]:
+        return None
+    return rect
+
+
+def grown_box(box, dilate: int, width: int, height: int) -> list:
+    """The area boxes_mask paints for one box, as [x0, y0, x1, y1) in the image:
+    cv2.rectangle fills the right and bottom edge too, and the dilation adds
+    dilate // 2 on every side (one less on the left and top for an even dilate,
+    so this is the area or one pixel more)."""
+    r = dilate // 2 if dilate > 0 else 0
+    x0, y0, x1, y1 = (int(v) for v in box[:4])
+    return [max(0, x0 - r), max(0, y0 - r), min(width, x1 + r + 1), min(height, y1 + r + 1)]
+
+
+def boxes_in_rect(boxes, rect, dilate: int, width: int, height: int) -> list:
+    """The boxes whose painted area (grown_box) reaches into rect."""
+    x0, y0, x1, y1 = rect
+    out = []
+    for b in boxes:
+        g = grown_box(b, dilate, width, height)
+        if g[0] < x1 and x0 < g[2] and g[1] < y1 and y0 < g[3]:
+            out.append(list(b))
+    return out
+
+
 def mask_rects(mask: np.ndarray) -> list:
     """The windows LaMa paints: each connected area of the mask with context
     around it (CONTEXT_MIN px or half its size), overlapping windows merged,
@@ -411,31 +472,47 @@ def plan(array: np.ndarray, head: dict | None = None, options: dict | None = Non
     """The watermarks of one image and what to do about them. array: the
     upright RGB uint8 pixels (head is not needed; it is accepted for the
     uniform call); options: conf (default DEFAULT_CONF), dilate, mode
-    ("inpaint", or "trim" to cut the largest clear rectangle when it keeps
-    trim_min_keep of the image, else paint), max_size (LaMa window), detector
-    (the model, default detector_lazy()), boxes (cached detections of this
-    image, else the detector runs).
+    ("inpaint"; "trim" to cut the largest clear rectangle when it keeps
+    trim_min_keep of the image, else paint; "adaptive" to cut off the
+    watermarks at the border, at most trim_max_cut of a side each and
+    trim_min_keep of the image in all, and paint the rest), trim_min_keep
+    (default DEFAULT_TRIM_MIN_KEEP, DEFAULT_ADAPTIVE_MIN_KEEP for adaptive),
+    trim_max_cut, max_size (LaMa window), detector (the model, default
+    detector_lazy()), boxes (cached detections of this image, else the
+    detector runs).
     -> {"boxes": [[x0, y0, x1, y1, conf], ...], "action": "" (no watermark),
-        inpaint or trim, "trim_box": [x0, y0, x1, y1] for a trim, "size":
-        [w, h], and the dilate, max_size and mode used}"""
-    opts = {"conf": DEFAULT_CONF, "dilate": DEFAULT_DILATE, "mode": "inpaint", "trim_min_keep": DEFAULT_TRIM_MIN_KEEP,
-            "max_size": DEFAULT_MAX_SIZE, "detector": None, "boxes": None, **(options or {})}
+        inpaint, trim or trim+inpaint, "trim_box": [x0, y0, x1, y1] for a
+        trim, "paint_boxes": the boxes painted (in the pixels of the whole
+        image), "size": [w, h], and the dilate, max_size and mode used}"""
+    opts = {"conf": DEFAULT_CONF, "dilate": DEFAULT_DILATE, "mode": "inpaint", "trim_min_keep": None,
+            "trim_max_cut": DEFAULT_TRIM_MAX_CUT, "max_size": DEFAULT_MAX_SIZE, "detector": None, "boxes": None,
+            **(options or {})}
+    if opts["trim_min_keep"] is None:
+        opts["trim_min_keep"] = DEFAULT_ADAPTIVE_MIN_KEEP if opts["mode"] == "adaptive" else DEFAULT_TRIM_MIN_KEEP
     h, w = array.shape[:2]
     boxes = opts["boxes"]
     if boxes is None:
         model = opts["detector"] or detector_lazy()[1]
         boxes = detect(model, array, opts["conf"])
     boxes = [list(b) for b in boxes]
-    out = {"boxes": boxes, "action": "", "trim_box": None, "size": [w, h], "dilate": opts["dilate"],
-           "max_size": opts["max_size"], "mode": opts["mode"]}
+    out = {"boxes": boxes, "action": "", "trim_box": None, "paint_boxes": [], "size": [w, h],
+           "dilate": opts["dilate"], "max_size": opts["max_size"], "mode": opts["mode"]}
     if not boxes:
         return out
-    out["action"] = "inpaint"
+    out.update(action="inpaint", paint_boxes=boxes)
     if opts["mode"] == "trim":
         mask = boxes_mask(array.shape, boxes, opts["dilate"])
         rect = largest_clear_rect(mask_boxes(mask), w, h)
         if rect and (rect[2] - rect[0]) * (rect[3] - rect[1]) >= opts["trim_min_keep"] * w * h:
-            out.update(action="trim", trim_box=rect)
+            out.update(action="trim", trim_box=rect, paint_boxes=[])
+    elif opts["mode"] == "adaptive":
+        # each box on its own, not the merged areas of the mask: a box that touches a
+        # banner at the border is painted in the cut image, and the banner still goes
+        grown = [grown_box(b, opts["dilate"], w, h) for b in boxes]
+        rect = adaptive_trim_rect(grown, w, h, opts["trim_max_cut"], opts["trim_min_keep"])
+        if rect:
+            left = boxes_in_rect(boxes, rect, opts["dilate"], w, h)
+            out.update(action="trim+inpaint" if left else "trim", trim_box=rect, paint_boxes=left)
     return out
 
 
@@ -447,14 +524,21 @@ def mask_boxes(mask: np.ndarray) -> list:
 
 
 def apply(array: np.ndarray, plan: dict, lama: Lama | None = None) -> np.ndarray:
-    """The image with its watermarks painted out, or cut to the trim box; the
+    """The image with its watermarks painted out, or cut to the trim box, or
+    both (the boxes left inside the trim box painted in the cut image); the
     array itself when there is no watermark."""
-    if plan["action"] == "trim":
+    dilate, max_size = plan.get("dilate", DEFAULT_DILATE), plan.get("max_size", DEFAULT_MAX_SIZE)
+    if plan["action"] in ("trim", "trim+inpaint"):
         x0, y0, x1, y1 = plan["trim_box"]
-        return array[y0:y1, x0:x1]
+        cut = array[y0:y1, x0:x1]
+        if plan["action"] == "trim":
+            return cut
+        w, h = x1 - x0, y1 - y0
+        shifted = [[max(0, b[0] - x0), max(0, b[1] - y0), min(w, b[2] - x0), min(h, b[3] - y0)] + list(b[4:])
+                   for b in plan["paint_boxes"]]
+        return inpaint(np.ascontiguousarray(cut), shifted, dilate, max_size, lama)
     if plan["action"] == "inpaint":
-        return inpaint(array, plan["boxes"], plan.get("dilate", DEFAULT_DILATE), plan.get("max_size", DEFAULT_MAX_SIZE),
-                       lama)
+        return inpaint(array, plan.get("paint_boxes") or plan["boxes"], dilate, max_size, lama)
     return array
 
 
@@ -836,11 +920,13 @@ def save_cache(root: Path, signature: dict, files: dict) -> None:
 
 
 def draw_preview(array: np.ndarray, p: dict, dest: Path) -> None:
-    """The image with the mask tinted red and the trim box in yellow, at most 1600 px."""
+    """The image with the painted area tinted red, every box outlined in red and
+    the trim box in yellow, at most 1600 px."""
     im = Image.fromarray(array).convert("RGBA")
     over = Image.new("RGBA", im.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(over)
-    mask = boxes_mask(array.shape, p["boxes"], p["dilate"])
+    painted = p["paint_boxes"] if "paint_boxes" in p else p["boxes"]
+    mask = boxes_mask(array.shape, painted, p["dilate"])
     red = Image.new("RGBA", im.size, (255, 0, 0, 110))
     over.paste(red, (0, 0), Image.fromarray(mask))
     for b in p["boxes"]:
@@ -911,11 +997,11 @@ def process_folder(root: Path, out: Path, args) -> int:
         if detector_name != name_hint:
             cache = {} if args.reanalyse else load_cache(root, cache_signature(detector_name, args.conf))
     signature = cache_signature(detector_name, args.conf)
-    mode = "trim" if args.trim else "inpaint"
+    mode = "adaptive" if args.adaptive_trim else "trim" if args.trim else "inpaint"
     options = {"conf": args.conf, "dilate": args.dilate, "mode": mode, "trim_min_keep": args.trim_min_keep,
-               "max_size": args.max_size}
+               "trim_max_cut": args.trim_max_cut, "max_size": args.max_size}
     rows, jobs, new_cache, listed = [], [], {}, {}
-    counts = {"painted": 0, "trimmed": 0, "clean": 0, "skipped": 0, "failed": 0}
+    counts = {"painted": 0, "trimmed": 0, "trimmed and painted": 0, "clean": 0, "skipped": 0, "failed": 0}
     preview_dir = run_dir(root) / PREVIEW_DIRNAME
     if args.dry_run and args.previews and preview_dir.is_dir():
         shutil.rmtree(preview_dir)
@@ -965,7 +1051,7 @@ def process_folder(root: Path, out: Path, args) -> int:
                             job = {"kind": "array", "src": str(p), "dst": str(out / output_name(rel, head["format"], args.png)),
                                    "array": apply(array, plan_), "fmt": "JPEG" if head["format"] == "JPEG" and not args.png else "PNG",
                                    "sidecars": sidecars}
-                    else:
+                    else:                                     # inpaint, trim+inpaint
                         job = {"kind": "array", "src": str(p), "dst": str(out / output_name(rel, head["format"], args.png)),
                                "array": apply(array, plan_), "fmt": "JPEG" if head["format"] == "JPEG" and not args.png else "PNG",
                                "sidecars": sidecars}
@@ -981,9 +1067,8 @@ def process_folder(root: Path, out: Path, args) -> int:
                     else:
                         result = "clean, not written"
                 row[-1] = result
-                if args.dry_run or result:
-                    counts["painted" if what == "inpaint" else "trimmed" if what == "trim" else "clean"] += \
-                        1 if result != "exists, skipped" else 0
+                if (args.dry_run or result) and result != "exists, skipped":
+                    counts[COUNT_KEYS[what]] += 1
                 boxes_txt = f"{len(plan_['boxes'])} watermark(s)" if plan_["boxes"] else "no watermark"
                 print(f"[{n}/{len(files)}] {rel}: {boxes_txt}, {what}" + (f" ({result})" if result else ""), flush=True)
         for row0, what0, fut in pending:
@@ -994,7 +1079,9 @@ def process_folder(root: Path, out: Path, args) -> int:
         save_cache(root, signature, {**{k: v for k, v in cache.items() if k not in new_cache}, **new_cache})
     report = write_report(root, rows)
     print(f"{root}: {len(files):,} images, {time.perf_counter() - t0:.0f}s; "
-          f"{counts['painted']:,} painted, {counts['trimmed']:,} trimmed, {counts['clean']:,} without a watermark"
+          f"{counts['painted']:,} painted, {counts['trimmed']:,} trimmed, "
+          + (f"{counts['trimmed and painted']:,} trimmed and painted, " if mode == "adaptive" else "")
+          + f"{counts['clean']:,} without a watermark"
           + (f", {counts['skipped']:,} skipped (output exists)" if counts["skipped"] else "")
           + (f", {counts['failed']:,} failed" if counts["failed"] else ""))
     print(f"  report:  {report}")
@@ -1012,8 +1099,11 @@ def finish(res: dict, what: str, row: list, counts: dict) -> None:
         row[-1] = "error: " + res["error"]
         print(f"  could not write {row[0]}: {res['error']}", flush=True)
     else:
-        counts["painted" if what == "inpaint" else "trimmed" if what == "trim" else "clean"] += 1
+        counts[COUNT_KEYS[what]] += 1
         row[-1] = "written"
+
+
+COUNT_KEYS = {"inpaint": "painted", "trim": "trimmed", "trim+inpaint": "trimmed and painted", "clean": "clean"}
 
 
 # --- command line ---------------------------------------------------------------------
@@ -1040,10 +1130,18 @@ def main(argv=None) -> int:
     ap.add_argument("--conf", type=float, default=DEFAULT_CONF, help=f"detector confidence threshold (default {DEFAULT_CONF})")
     ap.add_argument("--dilate", type=int, default=DEFAULT_DILATE, metavar="N",
                     help=f"grow the detected boxes by N pixels before painting (default {DEFAULT_DILATE})")
-    ap.add_argument("--trim", action="store_true",
-                    help="cut the largest watermark-free rectangle out instead of painting, when it keeps enough")
-    ap.add_argument("--trim-min-keep", type=float, default=DEFAULT_TRIM_MIN_KEEP, metavar="X",
-                    help=f"with --trim: the share of the image a trim must keep, else the image is painted (default {DEFAULT_TRIM_MIN_KEEP})")
+    trim = ap.add_mutually_exclusive_group()
+    trim.add_argument("--trim", action="store_true",
+                      help="cut the largest watermark-free rectangle out instead of painting, when it keeps enough")
+    trim.add_argument("--adaptive-trim", action="store_true",
+                      help="cut off the watermarks at the border (at most --trim-max-cut of a side each) and paint "
+                           "the ones further in; one image can get both")
+    ap.add_argument("--trim-min-keep", type=float, default=None, metavar="X",
+                    help=f"the share of the image a trim must keep, else less is cut and more painted "
+                         f"(default {DEFAULT_TRIM_MIN_KEEP} with --trim, {DEFAULT_ADAPTIVE_MIN_KEEP} with --adaptive-trim)")
+    ap.add_argument("--trim-max-cut", type=float, default=DEFAULT_TRIM_MAX_CUT, metavar="X",
+                    help=f"with --adaptive-trim: the most cut off one side, as a share of the width or height; a "
+                         f"watermark that needs a deeper cut is painted (default {DEFAULT_TRIM_MAX_CUT})")
     ap.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE, metavar="N",
                     help=f"longest side of a LaMa window; larger windows are scaled down for LaMa (default {DEFAULT_MAX_SIZE})")
     ap.add_argument("--png", action="store_true", help="write every painted or trimmed image as PNG")
@@ -1075,6 +1173,10 @@ def main(argv=None) -> int:
             return 0
     if not args.folders:
         ap.error("give at least one folder")
+    if args.trim_min_keep is not None and not 0 < args.trim_min_keep <= 1:
+        ap.error(f"--trim-min-keep must be in (0, 1], got {args.trim_min_keep}")
+    if not 0 <= args.trim_max_cut < 1:
+        ap.error(f"--trim-max-cut must be in [0, 1), got {args.trim_max_cut}")
     roots = [Path(f).resolve() for f in args.folders]
     for r in roots:
         if not r.is_dir():

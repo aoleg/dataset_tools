@@ -117,6 +117,7 @@ DEFAULT_THREADS = 4
 JPEG_QUALITY = 97
 PNG_LEVEL = 6
 TRIM_MIN_OF_REFRAME = 0.5         # a trim that keeps less of the reframe crop is dropped for painting
+WM_MODES = ("inpaint", "trim", "adaptive")
 HEAD_KEYS = ("format", "kind", "mode", "bits", "width", "height", "mcu", "orientation", "frames", "error",
              "header_q", "lossless_webp", "transparent", "stored")
 
@@ -126,7 +127,8 @@ JOB_EXAMPLE = {
     "stages": {
         "borders": {"dark": True, "min_area": rb.DEFAULT_MIN_AREA},
         "watermark": {"conf": wm.DEFAULT_CONF, "dilate": wm.DEFAULT_DILATE, "mode": "inpaint",
-                      "trim_min_keep": wm.DEFAULT_TRIM_MIN_KEEP, "max_size": wm.DEFAULT_MAX_SIZE},
+                      "trim_min_keep": wm.DEFAULT_TRIM_MIN_KEEP, "trim_max_cut": wm.DEFAULT_TRIM_MAX_CUT,
+                      "max_size": wm.DEFAULT_MAX_SIZE},
         "reframe": {"ratios": rf.AR_FAMILIES, "mode": rf.DEFAULT_MODE, "overrides": True},
         "jpeg_cleanup": {"threshold": jc.DEFAULT_THRESHOLD, "qf_offset": jc.DEFAULT_QF_OFFSET,
                          "min_block_drop": jc.DEFAULT_MIN_BLOCK_DROP, "min_qf_gain": jc.DEFAULT_MIN_QF_GAIN,
@@ -434,8 +436,15 @@ class Stages:
         s = job.stages
         self.borders = {"dark": True, "min_area": rb.DEFAULT_MIN_AREA, **(s.get("borders") or {})} if "borders" in s else None
         self.watermark = ({"conf": wm.DEFAULT_CONF, "dilate": wm.DEFAULT_DILATE, "mode": "inpaint",
-                           "trim_min_keep": wm.DEFAULT_TRIM_MIN_KEEP, "max_size": wm.DEFAULT_MAX_SIZE,
-                           **(s.get("watermark") or {})} if "watermark" in s else None)
+                           "trim_min_keep": None, "trim_max_cut": wm.DEFAULT_TRIM_MAX_CUT,
+                           "max_size": wm.DEFAULT_MAX_SIZE, **(s.get("watermark") or {})} if "watermark" in s else None)
+        if self.watermark:
+            if self.watermark["mode"] not in WM_MODES:
+                raise SystemExit(f"watermark: unknown mode {self.watermark['mode']!r}; "
+                                 f"choose from {', '.join(WM_MODES)}")
+            if self.watermark["trim_min_keep"] is None:
+                self.watermark["trim_min_keep"] = (wm.DEFAULT_ADAPTIVE_MIN_KEEP if self.watermark["mode"] == "adaptive"
+                                                   else wm.DEFAULT_TRIM_MIN_KEEP)
         self.reframe = ({"ratios": list(rf.AR_FAMILIES), "mode": rf.DEFAULT_MODE, "overrides": True, **(s.get("reframe") or {})}
                         if "reframe" in s else None)
         self.cleanup = ({"threshold": jc.DEFAULT_THRESHOLD, "qf_offset": jc.DEFAULT_QF_OFFSET,
@@ -631,6 +640,9 @@ def compose(it: Item, caches: Caches, stages: Stages) -> dict:
     if rf_box:
         crop_box = rf_box
         changed.append("reframe")
+    adaptive = bool(stages.watermark) and stages.watermark["mode"] == "adaptive"
+    if adaptive and wm_boxes:
+        trim_box = adaptive_trim(wm_boxes, stages.watermark, crop_box, W, H)
     if trim_box:
         both = intersect(crop_box, trim_box)
         if both and area(both) >= TRIM_MIN_OF_REFRAME * area(crop_box):
@@ -653,8 +665,9 @@ def compose(it: Item, caches: Caches, stages: Stages) -> dict:
         entry["box"], entry["stored_box"] = final, stored_box
     x0, y0, x1, y1 = final
     cw, ch = x1 - x0, y1 - y0
-    # the watermark boxes still inside the crop, in crop coordinates
-    if wm_boxes and not trim_box:
+    # the watermark boxes still inside the crop, in crop coordinates (an adaptive
+    # trim leaves the ones away from the border to be painted)
+    if wm_boxes and (not trim_box or adaptive):
         inside = []
         for b in wm_boxes:
             cut = intersect(b[:4], final)
@@ -662,7 +675,8 @@ def compose(it: Item, caches: Caches, stages: Stages) -> dict:
                 inside.append(shift(cut, -x0, -y0) + [b[4]])
         if inside:
             entry["wm_inside"] = inside
-            changed.append("watermark")
+            if "watermark" not in changed:
+                changed.append("watermark")
             notes.setdefault("watermark", {})["painted"] = len(inside)
     # the face boxes, moved into the crop
     if stages.faces:
@@ -691,6 +705,21 @@ def compose(it: Item, caches: Caches, stages: Stages) -> dict:
             entry["cleanup"] = {"m": None if m.get("skip") else m, "verdict": None}
             notes["jpeg_cleanup"] = {"action": "eligible", "qf": m.get("qf")}
     return entry
+
+
+def adaptive_trim(wm_boxes, opts: dict, within, W: int, H: int):
+    """The trim of the "adaptive" watermark mode inside the composed box: the
+    watermarks at its border cut off (each side at most trim_max_cut of the
+    box, trim_min_keep of the box kept), as watermark.py --adaptive-trim does on
+    the whole image. -> the trim box in upright pixels, or None."""
+    x0, y0, x1, y1 = within
+    grown = []
+    for b in wm_boxes:
+        g = intersect(wm.grown_box(b, opts["dilate"], W, H), within)
+        if g:
+            grown.append(shift(g, -x0, -y0))
+    rect = wm.adaptive_trim_rect(grown, x1 - x0, y1 - y0, opts["trim_max_cut"], opts["trim_min_keep"])
+    return shift(rect, x0, y0) if rect else None
 
 
 def cleanup_signature(entry: dict, stages: Stages) -> str:
@@ -753,7 +782,10 @@ class Previews:
                              self.dir / "reframe" / (it.rel + ".jpg"), entry["reframe"]["crop"])
         if entry.get("wm_boxes"):
             trim = entry["box"] if entry["notes"].get("watermark", {}).get("trim") else None
-            plan_ = {"boxes": entry["wm_boxes"], "dilate": stages.watermark["dilate"], "trim_box": trim}
+            x0, y0 = (entry["box"] or [0, 0])[:2]
+            painted = [shift(b[:4], x0, y0) for b in entry["wm_inside"]]       # back into the original
+            plan_ = {"boxes": entry["wm_boxes"], "dilate": stages.watermark["dilate"], "trim_box": trim,
+                     "paint_boxes": painted}
             self._submit(wm.draw_preview, array, plan_, self.dir / "watermark" / (it.rel + ".jpg"))
         if entry.get("borders_result") and entry["notes"]["borders"]["action"] in ("crop", "review", "too small"):
             stored = Image.fromarray(rb.to_stored(array, head["orientation"]))
